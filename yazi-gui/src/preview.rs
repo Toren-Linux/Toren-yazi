@@ -1,0 +1,118 @@
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, mpsc};
+
+use eframe::egui::ColorImage;
+use syntect::easy::HighlightLines;
+use syntect::highlighting::ThemeSet;
+use syntect::parsing::SyntaxSet;
+use tokio::runtime::Runtime;
+
+use crate::fs_worker::{FileEntry, SortBy, read_dir_entries};
+
+static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+
+#[derive(Clone, Debug)]
+pub struct HighlightSpan {
+	pub color: [u8; 3],
+	pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum PreviewKind {
+	Empty,
+	Directory(Vec<FileEntry>),
+	Image {
+		size: [usize; 2],
+		rgba: Vec<u8>,
+	},
+	Text(Vec<Vec<HighlightSpan>>),
+	Binary(String),
+	Error(String),
+}
+
+impl PreviewKind {
+	pub fn into_color_image(size: [usize; 2], rgba: &[u8]) -> ColorImage {
+		ColorImage::from_rgba_unmultiplied(size, rgba)
+	}
+}
+
+#[derive(Clone, Debug)]
+pub struct PreviewResult {
+	pub generation: u64,
+	#[allow(dead_code)]
+	pub path: PathBuf,
+	pub kind: PreviewKind,
+}
+
+pub fn spawn_preview(rt: &Runtime, tx: mpsc::Sender<PreviewResult>, generation: u64, path: PathBuf, show_hidden: bool) {
+	rt.spawn_blocking(move || {
+		let kind = build_preview(&path, show_hidden);
+		let _ = tx.send(PreviewResult { generation, path, kind });
+	});
+}
+
+fn build_preview(path: &Path, show_hidden: bool) -> PreviewKind {
+	if path.is_dir() {
+		return match read_dir_entries(path, show_hidden, SortBy::Name, false) {
+			Ok(mut entries) => {
+				entries.truncate(120);
+				PreviewKind::Directory(entries)
+			}
+			Err(e) => PreviewKind::Error(e),
+		};
+	}
+
+	let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+	if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tga") {
+		if let Ok(img) = image::open(path) {
+			let thumb = img.thumbnail(900, 900).to_rgba8();
+			let size = [thumb.width() as usize, thumb.height() as usize];
+			return PreviewKind::Image { size, rgba: thumb.into_raw() };
+		}
+	}
+
+	const MAX_BYTES: usize = 96 * 1024;
+	let Ok(mut file) = File::open(path) else {
+		return PreviewKind::Error("Cannot open file".to_string());
+	};
+	let mut buf = vec![0u8; MAX_BYTES];
+	let Ok(n) = file.read(&mut buf) else {
+		return PreviewKind::Error("Failed to read file".to_string());
+	};
+	buf.truncate(n);
+	if buf.contains(&0) {
+		let size = fs::metadata(path).map_or(0, |m| m.len());
+		return PreviewKind::Binary(format!("Binary file ({size} bytes)"));
+	}
+	let text = String::from_utf8_lossy(&buf);
+	let syntax = SYNTAX_SET
+		.find_syntax_for_file(path)
+		.ok()
+		.flatten()
+		.unwrap_or_else(|| SYNTAX_SET.find_syntax_plain_text());
+	let theme = THEME_SET
+		.themes
+		.get("base16-ocean.dark")
+		.or_else(|| THEME_SET.themes.values().next())
+		.expect("syntect has default themes");
+	let mut h = HighlightLines::new(syntax, theme);
+	let mut lines = Vec::new();
+	for line in text.lines().take(300) {
+		let Ok(ranges) = h.highlight_line(line, &SYNTAX_SET) else {
+			lines.push(vec![HighlightSpan { color: [220, 220, 225], text: line.to_string() }]);
+			continue;
+		};
+		let spans = ranges
+			.into_iter()
+			.map(|(style, s)| HighlightSpan {
+				color: [style.foreground.r, style.foreground.g, style.foreground.b],
+				text: s.to_string(),
+			})
+			.collect();
+		lines.push(spans);
+	}
+	PreviewKind::Text(lines)
+}
