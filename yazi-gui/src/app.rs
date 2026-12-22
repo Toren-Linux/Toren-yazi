@@ -10,10 +10,10 @@ use eframe::egui::{
 use tokio::runtime::Runtime;
 
 use crate::fs_worker::{
-	DirLoadResult, FileEntry, SortBy, copy_or_move_items, open_in_terminal_yazi, open_with_system,
-	spawn_dir_load, trash_or_delete,
+	DirLoadResult, FileEntry, SortBy, copy_or_move_items, open_with_system, spawn_dir_load,
+	trash_or_delete,
 };
-use crate::icons::{IconKind, entry_icon, paint_icon, sidebar_icon};
+use crate::icons::{IconKind, ToolbarIcon, entry_icon, paint_icon, paint_toolbar_icon, sidebar_icon};
 use crate::preview::{PreviewKind, PreviewResult, spawn_preview};
 use crate::theme::TorenPalette;
 
@@ -609,19 +609,17 @@ impl TorenYaziApp {
 					if ui.add_enabled(can_fwd, egui::Button::new("▶")).on_hover_text("Forward").clicked() {
 						self.go_forward();
 					}
-					if ui.button("Up").on_hover_text("Parent directory").clicked() {
-						self.go_parent();
-					}
 					if ui.button("↻").on_hover_text("Refresh").clicked() {
 						self.reload_active();
 					}
 
-					// Right-aligned controls first? No, we want breadcrumbs to fill middle cleanly.
-					let path_bar_w = (ui.available_width() - 420.0).max(180.0);
+					let path_bar_w = (ui.available_width() - 310.0).max(160.0);
 					if self.editing_path {
 						let resp = ui.add_sized(
-							[path_bar_w, 28.0],
-							egui::TextEdit::singleline(&mut self.path_input),
+							[path_bar_w, 26.0],
+							egui::TextEdit::singleline(&mut self.path_input)
+								.vertical_align(Align::Center)
+								.margin(Margin::symmetric(8, 4)),
 						);
 						if self.focus_path_input {
 							resp.request_focus();
@@ -645,8 +643,9 @@ impl TorenYaziApp {
 							.stroke(Stroke::new(1.0_f32, self.palette.line))
 							.inner_margin(Margin::symmetric(8, 3))
 							.show(ui, |ui| {
-								ui.set_max_width(path_bar_w);
-								ui.horizontal(|ui| {
+								ui.set_width(path_bar_w - 18.0);
+								ui.set_height(20.0);
+								ui.horizontal_centered(|ui| {
 									ui.spacing_mut().item_spacing.x = 2.0;
 									let cwd = self.tab().cwd.clone();
 									let mut acc = PathBuf::new();
@@ -686,29 +685,55 @@ impl TorenYaziApp {
 					}
 
 					ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-						if ui.button("Terminal").on_hover_text("Open current folder in terminal").clicked() {
-							open_in_terminal_yazi(&self.tab().cwd);
-						}
-
 						if ui.selectable_label(self.show_preview, "Preview").on_hover_text("Toggle preview (F3)").clicked() {
 							self.show_preview = !self.show_preview;
 							self.last_preview_path = None;
 						}
 
-						if ui.selectable_label(self.view_mode == ViewMode::Columns, "Columns").clicked() {
-							self.view_mode = ViewMode::Columns;
-							self.last_preview_path = None;
-						}
-						if ui.selectable_label(self.view_mode == ViewMode::List, "List").clicked() {
-							self.view_mode = ViewMode::List;
-						}
-						if ui.selectable_label(self.view_mode == ViewMode::Grid, "Grid").clicked() {
-							self.view_mode = ViewMode::Grid;
+						for (mode, icon, tip) in [
+							(ViewMode::Columns, ToolbarIcon::Columns, "Columns view"),
+							(ViewMode::List, ToolbarIcon::List, "List view"),
+							(ViewMode::Grid, ToolbarIcon::Grid, "Grid view"),
+						] {
+							let active = self.view_mode == mode;
+							let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
+							if ui.is_rect_visible(rect) {
+								let painter = ui.painter();
+								let bg = if active {
+									self.palette.accent.gamma_multiply(0.22)
+								} else if resp.hovered() {
+									self.palette.surface_hover
+								} else {
+									self.palette.surface_alt
+								};
+								let stroke_c = if active { self.palette.accent } else { self.palette.line };
+								painter.rect_filled(rect, CornerRadius::same(6), bg);
+								painter.rect_stroke(
+									rect,
+									CornerRadius::same(6),
+									Stroke::new(1.0_f32, stroke_c),
+									egui::StrokeKind::Inside,
+								);
+								paint_toolbar_icon(
+									painter,
+									rect.shrink(4.0),
+									icon,
+									if active { self.palette.accent } else { self.palette.ink_dim },
+								);
+							}
+							if resp.on_hover_text(tip).clicked() {
+								self.view_mode = mode;
+								if mode == ViewMode::Columns {
+									self.last_preview_path = None;
+								}
+							}
 						}
 
-						let resp = ui.add(
+						let resp = ui.add_sized(
+							[140.0, 26.0],
 							egui::TextEdit::singleline(&mut self.tab_mut().filter)
-								.desired_width(130.0)
+								.vertical_align(Align::Center)
+								.margin(Margin::symmetric(8, 4))
 								.hint_text("Search (/)"),
 						);
 						if self.focus_filter {

@@ -180,3 +180,57 @@ pub fn entry_icon(is_dir: bool, is_symlink: bool, mode: u32, path: &std::path::P
 
 #[allow(dead_code)]
 pub fn _unused_pos(_: Pos2) {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarIcon {
+	Grid,
+	List,
+	Columns,
+}
+
+pub fn paint_toolbar_icon(painter: &Painter, rect: Rect, icon: ToolbarIcon, color: Color32) {
+	let c = rect.center();
+	let s = rect.width().min(rect.height()) * 0.72;
+	match icon {
+		ToolbarIcon::Grid => {
+			let cell = s * 0.42;
+			let gap = s * 0.16;
+			let start_x = c.x - cell - gap * 0.5;
+			let start_y = c.y - cell - gap * 0.5;
+			for r in 0..2 {
+				for col in 0..2 {
+					let box_r = Rect::from_min_size(
+						pos2(start_x + col as f32 * (cell + gap), start_y + r as f32 * (cell + gap)),
+						Vec2::splat(cell),
+					);
+					painter.rect_filled(box_r, CornerRadius::same(1), color);
+				}
+			}
+		}
+		ToolbarIcon::List => {
+			let left = c.x - s * 0.48;
+			let right = c.x + s * 0.48;
+			let stroke = Stroke::new((s * 0.13).max(1.5), color);
+			for row in [-0.30_f32, 0.0, 0.30] {
+				let y = c.y + s * row;
+				painter.circle_filled(pos2(left + s * 0.08, y), (s * 0.08).max(1.2), color);
+				painter.line_segment([pos2(left + s * 0.24, y), pos2(right, y)], stroke);
+			}
+		}
+		ToolbarIcon::Columns => {
+			let col_w = s * 0.25;
+			let gap = s * 0.12;
+			let total_w = col_w * 3.0 + gap * 2.0;
+			let start_x = c.x - total_w * 0.5;
+			let h = s * 0.78;
+			let top = c.y - h * 0.5;
+			for i in 0..3 {
+				let col_r = Rect::from_min_size(
+					pos2(start_x + i as f32 * (col_w + gap), top),
+					Vec2::new(col_w, h),
+				);
+				painter.rect_filled(col_r, CornerRadius::same(1), color);
+			}
+		}
+	}
+}
