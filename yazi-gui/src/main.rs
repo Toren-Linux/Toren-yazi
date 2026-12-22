@@ -10,7 +10,7 @@ use clap::Parser;
 use eframe::egui;
 
 #[derive(Parser, Debug)]
-#[command(name = "toren-yazi", about = "Toren OS native GUI over Yazi")]
+#[command(name = "toren-yazi", about = "Toren Files — fast native file manager")]
 struct Args {
 	/// Starting directory (defaults to current working directory or $HOME)
 	path: Option<PathBuf>,

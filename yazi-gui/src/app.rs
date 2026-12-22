@@ -609,7 +609,7 @@ impl TorenYaziApp {
 					if ui.add_enabled(can_fwd, egui::Button::new("▶")).on_hover_text("Forward").clicked() {
 						self.go_forward();
 					}
-					if ui.button("▲").on_hover_text("Up").clicked() {
+					if ui.button("Up").on_hover_text("Parent directory").clicked() {
 						self.go_parent();
 					}
 					if ui.button("↻").on_hover_text("Refresh").clicked() {
@@ -672,7 +672,7 @@ impl TorenYaziApp {
 										}
 									}
 									ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-										if ui.add(egui::Button::new(RichText::new("✎").size(11.5)).frame(false))
+										if ui.add(egui::Button::new(RichText::new("Edit").size(11.0).color(self.palette.ink_dim)).frame(false))
 											.on_hover_text("Edit path (Ctrl+L)")
 											.clicked()
 										{
@@ -686,7 +686,7 @@ impl TorenYaziApp {
 					}
 
 					ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-						if ui.button("Yazi").on_hover_text("Open current folder in Yazi TUI").clicked() {
+						if ui.button("Terminal").on_hover_text("Open current folder in terminal").clicked() {
 							open_in_terminal_yazi(&self.tab().cwd);
 						}
 
