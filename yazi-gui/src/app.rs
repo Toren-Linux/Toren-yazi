@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use eframe::egui::{
-	self, Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Modifiers, RichText,
-	ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
+	self, Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Modifiers, Rect,
+	RichText, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Vec2, pos2,
 };
 use tokio::runtime::Runtime;
 
@@ -13,8 +13,16 @@ use crate::fs_worker::{
 	DirLoadResult, FileEntry, SortBy, copy_or_move_items, open_in_terminal_yazi, open_with_system,
 	spawn_dir_load, trash_or_delete,
 };
+use crate::icons::{IconKind, entry_icon, paint_icon, sidebar_icon};
 use crate::preview::{PreviewKind, PreviewResult, spawn_preview};
 use crate::theme::TorenPalette;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewMode {
+	Grid,
+	List,
+	Columns,
+}
 
 #[derive(Clone, Debug)]
 struct TabState {
@@ -83,10 +91,15 @@ pub struct TorenYaziApp {
 	palette: TorenPalette,
 	tabs: Vec<TabState>,
 	active_tab: usize,
+	view_mode: ViewMode,
+	show_preview: bool,
 	show_hidden: bool,
 	sort_by: SortBy,
 	sort_reverse: bool,
 	focus_filter: bool,
+	editing_path: bool,
+	path_input: String,
+	focus_path_input: bool,
 	modal: Option<ModalKind>,
 	clipboard: Option<Clipboard>,
 	status_msg: Option<String>,
@@ -112,15 +125,21 @@ impl TorenYaziApp {
 		let (dir_tx, dir_rx) = mpsc::channel();
 		let (prev_tx, prev_rx) = mpsc::channel();
 
+		let path_input = start_dir.to_string_lossy().into_owned();
 		let mut app = Self {
 			rt,
 			palette,
 			tabs: vec![TabState::new(start_dir)],
 			active_tab: 0,
+			view_mode: ViewMode::Grid,
+			show_preview: false,
 			show_hidden: false,
 			sort_by: SortBy::Name,
 			sort_reverse: false,
 			focus_filter: false,
+			editing_path: false,
+			path_input,
+			focus_path_input: false,
 			modal: None,
 			clipboard: None,
 			status_msg: None,
@@ -164,6 +183,8 @@ impl TorenYaziApp {
 		if !dir.is_dir() {
 			return;
 		}
+		self.editing_path = false;
+		self.path_input = dir.to_string_lossy().into_owned();
 		{
 			let tab = self.tab_mut();
 			if tab.cwd != dir {
@@ -190,9 +211,11 @@ impl TorenYaziApp {
 		let tab = self.tab_mut();
 		if tab.history_idx > 0 {
 			tab.history_idx -= 1;
-			tab.cwd = tab.history[tab.history_idx].clone();
+			let cwd = tab.history[tab.history_idx].clone();
+			tab.cwd = cwd.clone();
 			tab.cursor = 0;
 			tab.filter.clear();
+			self.path_input = cwd.to_string_lossy().into_owned();
 			self.reload_active();
 		}
 	}
@@ -201,9 +224,11 @@ impl TorenYaziApp {
 		let tab = self.tab_mut();
 		if tab.history_idx + 1 < tab.history.len() {
 			tab.history_idx += 1;
-			tab.cwd = tab.history[tab.history_idx].clone();
+			let cwd = tab.history[tab.history_idx].clone();
+			tab.cwd = cwd.clone();
 			tab.cursor = 0;
 			tab.filter.clear();
+			self.path_input = cwd.to_string_lossy().into_owned();
 			self.reload_active();
 		}
 	}
@@ -228,6 +253,9 @@ impl TorenYaziApp {
 	}
 
 	fn request_preview_if_needed(&mut self) {
+		if !self.show_preview && self.view_mode != ViewMode::Columns {
+			return;
+		}
 		let target = self.tab().current_entry().map(|e| e.path.clone());
 		if target == self.last_preview_path {
 			return;
@@ -288,6 +316,19 @@ impl TorenYaziApp {
 		}
 		let visible_len = self.tab().filtered_indices().len();
 		ctx.input(|i| {
+			if i.modifiers.ctrl && i.key_pressed(Key::L) {
+				self.editing_path = !self.editing_path;
+				if self.editing_path {
+					self.path_input = self.tab().cwd.to_string_lossy().into_owned();
+					self.focus_path_input = true;
+				}
+				return;
+			}
+			if i.key_pressed(Key::F3) {
+				self.show_preview = !self.show_preview;
+				self.last_preview_path = None;
+				return;
+			}
 			if i.modifiers.ctrl && i.key_pressed(Key::T) {
 				let cwd = self.tab().cwd.clone();
 				self.tabs.push(TabState::new(cwd));
@@ -301,11 +342,11 @@ impl TorenYaziApp {
 				self.reload_active();
 				return;
 			}
-			if i.key_pressed(Key::Slash) {
+			if i.key_pressed(Key::Slash) || (i.modifiers.ctrl && i.key_pressed(Key::F)) {
 				self.focus_filter = true;
 				return;
 			}
-			if i.key_pressed(Key::Period) {
+			if i.key_pressed(Key::Period) || (i.modifiers.ctrl && i.key_pressed(Key::H)) {
 				self.show_hidden = !self.show_hidden;
 				self.reload_active();
 				return;
@@ -344,21 +385,21 @@ impl TorenYaziApp {
 					}
 				}
 			}
-			if i.key_pressed(Key::Y) {
+			if i.key_pressed(Key::Y) || (i.modifiers.ctrl && i.key_pressed(Key::C)) {
 				let paths = self.target_paths();
 				if !paths.is_empty() {
-					self.status_msg = Some(format!("Yanked {} item(s)", paths.len()));
+					self.status_msg = Some(format!("Copied {} item(s)", paths.len()));
 					self.clipboard = Some(Clipboard { cut: false, paths });
 				}
 			}
-			if i.key_pressed(Key::X) {
+			if i.key_pressed(Key::X) || (i.modifiers.ctrl && i.key_pressed(Key::X)) {
 				let paths = self.target_paths();
 				if !paths.is_empty() {
 					self.status_msg = Some(format!("Cut {} item(s)", paths.len()));
 					self.clipboard = Some(Clipboard { cut: true, paths });
 				}
 			}
-			if i.key_pressed(Key::P) {
+			if i.key_pressed(Key::P) || (i.modifiers.ctrl && i.key_pressed(Key::V)) {
 				if let Some(cb) = self.clipboard.clone() {
 					match copy_or_move_items(&cb.paths, &self.tab().cwd, cb.cut) {
 						Ok(()) => {
@@ -383,7 +424,7 @@ impl TorenYaziApp {
 					self.modal = Some(ModalKind::ConfirmDelete { targets });
 				}
 			}
-			if i.key_pressed(Key::R) {
+			if i.key_pressed(Key::R) || i.key_pressed(Key::F2) {
 				if let Some(entry) = self.tab().current_entry().cloned() {
 					self.modal = Some(ModalKind::Rename { target: entry.path, name: entry.name });
 				}
@@ -399,44 +440,44 @@ impl TorenYaziApp {
 		});
 	}
 
-	fn badge_for(&self, entry: &FileEntry) -> (&'static str, Color32) {
-		if entry.is_dir {
-			return ("DIR", self.palette.accent);
+	fn paint_sidebar_row(&self, ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+		let width = ui.available_width().max(80.0);
+		let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+		if ui.is_rect_visible(rect) {
+			let painter = ui.painter();
+			let bg = if active {
+				self.palette.accent.gamma_multiply(0.18)
+			} else if resp.hovered() {
+				self.palette.surface_hover
+			} else {
+				Color32::TRANSPARENT
+			};
+			if bg != Color32::TRANSPARENT {
+				painter.rect_filled(rect, CornerRadius::same(6), bg);
+			}
+			let icon_rect = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 9.0), Vec2::splat(18.0));
+			paint_icon(
+				painter,
+				icon_rect,
+				sidebar_icon(label),
+				if active { self.palette.accent } else { self.palette.ink_dim },
+				self.palette.ink_dim,
+			);
+			painter.text(
+				pos2(rect.left() + 36.0, rect.center().y),
+				egui::Align2::LEFT_CENTER,
+				label,
+				FontId::proportional(13.0),
+				if active { self.palette.ink } else { self.palette.ink.gamma_multiply(0.88) },
+			);
 		}
-		if entry.is_symlink {
-			return ("LNK", self.palette.teal);
-		}
-		let ext = entry
-			.path
-			.extension()
-			.and_then(|s| s.to_str())
-			.unwrap_or("")
-			.to_ascii_lowercase();
-		match ext.as_str() {
-			"rs" => ("RS", self.palette.warning),
-			"py" => ("PY", self.palette.warning),
-			"js" | "mjs" | "cjs" => ("JS", self.palette.warning),
-			"ts" | "tsx" | "jsx" => ("TS", self.palette.accent),
-			"c" | "cpp" | "h" | "hpp" | "go" | "java" => ("SRC", self.palette.teal),
-			"sh" | "bash" | "zsh" | "fish" => ("SH", self.palette.success),
-			"json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "conf" => ("CFG", self.palette.teal),
-			"md" | "txt" | "rst" | "log" => ("TXT", self.palette.ink_dim),
-			"png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" => ("IMG", self.palette.purple),
-			"mp4" | "mkv" | "webm" | "mov" | "avi" => ("VID", self.palette.purple),
-			"mp3" | "flac" | "wav" | "ogg" | "opus" => ("AUD", self.palette.purple),
-			"zip" | "tar" | "gz" | "xz" | "zst" | "7z" | "rar" => ("ARC", self.palette.danger),
-			"pdf" | "doc" | "docx" | "epub" => ("DOC", self.palette.danger),
-			_ if (entry.mode & 0o111) != 0 => ("BIN", self.palette.success),
-			_ => ("FILE", self.palette.ink_dim),
-		}
+		resp
 	}
 
-	fn paint_list_row(
+	fn paint_icon_row(
 		&self,
 		ui: &mut egui::Ui,
-		id_salt: (&str, usize),
-		badge: &str,
-		badge_color: Color32,
+		icon: IconKind,
 		name: &str,
 		right_text: Option<&str>,
 		is_cursor: bool,
@@ -444,67 +485,36 @@ impl TorenYaziApp {
 		dimmed: bool,
 	) -> egui::Response {
 		let width = ui.available_width().max(80.0);
-		let height = 28.0;
-		let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-
+		let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
 		if ui.is_rect_visible(rect) {
 			let painter = ui.painter();
 			let bg = if is_cursor {
-				self.palette.accent.gamma_multiply(0.16)
+				self.palette.accent.gamma_multiply(0.20)
 			} else if is_marked {
-				self.palette.accent.gamma_multiply(0.08)
+				self.palette.accent.gamma_multiply(0.10)
 			} else if resp.hovered() {
 				self.palette.surface_hover
 			} else {
 				Color32::TRANSPARENT
 			};
-
 			if bg != Color32::TRANSPARENT {
 				painter.rect_filled(rect, CornerRadius::same(6), bg);
 			}
-			if is_cursor {
-				let bar = egui::Rect::from_min_size(
-					rect.min + Vec2::new(1.0, 5.0),
-					Vec2::new(3.0, rect.height() - 10.0),
-				);
-				painter.rect_filled(bar, CornerRadius::same(2), self.palette.accent);
-			}
-
-			let mut x = rect.left() + 10.0;
+			let mut x = rect.left() + 8.0;
 			if is_marked {
-				let dot_center = egui::pos2(x + 3.0, rect.center().y);
-				painter.circle_filled(dot_center, 3.0, self.palette.accent);
+				painter.circle_filled(pos2(x + 3.0, rect.center().y), 3.0, self.palette.accent);
 				x += 10.0;
 			}
-
-			let badge_rect = egui::Rect::from_min_size(
-				egui::pos2(x, rect.center().y - 8.0),
-				Vec2::new(32.0, 16.0),
-			);
-			painter.rect_filled(
-				badge_rect,
-				CornerRadius::same(4),
-				badge_color.gamma_multiply(if dimmed { 0.10 } else { 0.18 }),
-			);
-			painter.text(
-				badge_rect.center(),
-				egui::Align2::CENTER_CENTER,
-				badge,
-				FontId::monospace(9.5),
-				if dimmed { badge_color.gamma_multiply(0.8) } else { badge_color },
-			);
-			x += 40.0;
+			let icon_rect = Rect::from_min_size(pos2(x, rect.center().y - 9.0), Vec2::splat(18.0));
+			paint_icon(painter, icon_rect, icon, self.palette.accent, self.palette.ink_dim);
+			x += 24.0;
 
 			let right_w = if let Some(rt) = right_text {
-				let galley = painter.layout_no_wrap(
-					rt.to_string(),
-					FontId::monospace(11.0),
-					self.palette.ink_dim,
-				);
-				let rw = galley.size().x + 12.0;
+				let g = painter.layout_no_wrap(rt.to_string(), FontId::monospace(11.0), self.palette.ink_dim);
+				let rw = g.size().x + 12.0;
 				painter.galley(
-					egui::pos2(rect.right() - 10.0 - galley.size().x, rect.center().y - galley.size().y * 0.5),
-					galley,
+					pos2(rect.right() - 10.0 - g.size().x, rect.center().y - g.size().y * 0.5),
+					g,
 					self.palette.ink_dim,
 				);
 				rw
@@ -512,154 +522,194 @@ impl TorenYaziApp {
 				8.0
 			};
 
-			let text_color = if is_cursor {
-				self.palette.ink
-			} else if dimmed {
-				self.palette.ink_dim
+			let color = if dimmed { self.palette.ink_dim } else { self.palette.ink };
+			let max_w = (rect.right() - right_w - x).max(20.0);
+			let galley = ellipsize(painter, name, FontId::proportional(13.0), color, max_w);
+			painter.galley(pos2(x, rect.center().y - galley.size().y * 0.5), galley, color);
+		}
+		resp
+	}
+
+	fn paint_grid_tile(
+		&self,
+		ui: &mut egui::Ui,
+		entry: &FileEntry,
+		is_cursor: bool,
+		is_marked: bool,
+	) -> egui::Response {
+		let tile_size = Vec2::new(104.0, 102.0);
+		let (rect, resp) = ui.allocate_exact_size(tile_size, Sense::click());
+		if ui.is_rect_visible(rect) {
+			let painter = ui.painter();
+			let bg = if is_cursor {
+				self.palette.accent.gamma_multiply(0.22)
+			} else if is_marked {
+				self.palette.accent.gamma_multiply(0.12)
+			} else if resp.hovered() {
+				self.palette.surface_hover
 			} else {
-				self.palette.ink
+				Color32::TRANSPARENT
 			};
-			let max_name_w = (rect.right() - right_w - x).max(24.0);
-			let mut name_galley = painter.layout(
-				name.to_string(),
-				FontId::proportional(13.0),
-				text_color,
-				f32::INFINITY,
-			);
-			if name_galley.size().x > max_name_w {
-				// Truncate cleanly with ellipsis
-				let mut clipped = name.chars().take(64).collect::<String>();
-				while clipped.len() > 1 {
-					clipped.pop();
-					let cand = format!("{clipped}…");
-					let g = painter.layout_no_wrap(cand, FontId::proportional(13.0), text_color);
-					if g.size().x <= max_name_w {
-						name_galley = g;
-						break;
-					}
-				}
+			if bg != Color32::TRANSPARENT {
+				painter.rect_filled(rect, CornerRadius::same(8), bg);
 			}
+			if is_cursor {
+				painter.rect_stroke(
+					rect,
+					CornerRadius::same(8),
+					Stroke::new(1.0_f32, self.palette.accent.gamma_multiply(0.7)),
+					egui::StrokeKind::Inside,
+				);
+			}
+			if is_marked {
+				painter.circle_filled(pos2(rect.right() - 10.0, rect.top() + 10.0), 4.0, self.palette.accent);
+			}
+
+			let icon_rect = Rect::from_center_size(
+				pos2(rect.center().x, rect.top() + 34.0),
+				Vec2::splat(48.0),
+			);
+			let icon = entry_icon(entry.is_dir, entry.is_symlink, entry.mode, &entry.path);
+			paint_icon(painter, icon_rect, icon, self.palette.accent, self.palette.ink_dim);
+
+			let galley = ellipsize(
+				painter,
+				&entry.name,
+				FontId::proportional(12.0),
+				self.palette.ink,
+				rect.width() - 10.0,
+			);
 			painter.galley(
-				egui::pos2(x, rect.center().y - name_galley.size().y * 0.5),
-				name_galley,
-				text_color,
+				pos2(rect.center().x - galley.size().x * 0.5, rect.top() + 68.0),
+				galley,
+				self.palette.ink,
 			);
 		}
-
-		let _ = id_salt;
 		resp
 	}
 
 	fn render_toolbar(&mut self, ctx: &egui::Context) {
 		egui::TopBottomPanel::top("toolbar")
-			.exact_height(48.0)
+			.exact_height(46.0)
 			.frame(
 				Frame::NONE
 					.fill(self.palette.surface)
-					.inner_margin(Margin::symmetric(12, 6))
+					.inner_margin(Margin::symmetric(10, 6))
 					.stroke(Stroke::new(1.0_f32, self.palette.line)),
 			)
 			.show(ctx, |ui| {
 				ui.horizontal_centered(|ui| {
-					ui.spacing_mut().item_spacing.x = 6.0;
+					ui.spacing_mut().item_spacing.x = 5.0;
 
 					let can_back = self.tab().history_idx > 0;
 					let can_fwd = self.tab().history_idx + 1 < self.tab().history.len();
-
 					if ui.add_enabled(can_back, egui::Button::new("◀")).on_hover_text("Back").clicked() {
 						self.go_back();
 					}
 					if ui.add_enabled(can_fwd, egui::Button::new("▶")).on_hover_text("Forward").clicked() {
 						self.go_forward();
 					}
-					if ui.button("▲").on_hover_text("Parent directory (h)").clicked() {
+					if ui.button("▲").on_hover_text("Up").clicked() {
 						self.go_parent();
 					}
+					if ui.button("↻").on_hover_text("Refresh").clicked() {
+						self.reload_active();
+					}
 
-					ui.add_space(4.0);
-
-					// Breadcrumb bar
-					Frame::NONE
-						.fill(self.palette.paper)
-						.corner_radius(CornerRadius::same(6))
-						.stroke(Stroke::new(1.0_f32, self.palette.line))
-						.inner_margin(Margin::symmetric(8, 3))
-						.show(ui, |ui| {
-							ui.horizontal(|ui| {
-								ui.spacing_mut().item_spacing.x = 3.0;
-								let cwd = self.tab().cwd.clone();
-								let mut acc = PathBuf::new();
-								for (idx, comp) in cwd.components().enumerate() {
-									acc.push(comp);
-									let target = acc.clone();
-									let label = if idx == 0 {
-										"/".to_string()
-									} else {
-										comp.as_os_str().to_string_lossy().into_owned()
-									};
-									let is_cur = target == cwd;
-									let text = RichText::new(label).size(12.5).color(if is_cur {
-										self.palette.accent
-									} else {
-										self.palette.ink_dim
+					// Right-aligned controls first? No, we want breadcrumbs to fill middle cleanly.
+					let path_bar_w = (ui.available_width() - 420.0).max(180.0);
+					if self.editing_path {
+						let resp = ui.add_sized(
+							[path_bar_w, 28.0],
+							egui::TextEdit::singleline(&mut self.path_input),
+						);
+						if self.focus_path_input {
+							resp.request_focus();
+							self.focus_path_input = false;
+						}
+						if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+							let p = PathBuf::from(self.path_input.trim());
+							if p.is_dir() {
+								self.navigate_to(p, None);
+							} else {
+								self.status_msg = Some("Directory not found".to_string());
+							}
+							self.editing_path = false;
+						} else if ui.input(|i| i.key_pressed(Key::Escape)) {
+							self.editing_path = false;
+						}
+					} else {
+						Frame::NONE
+							.fill(self.palette.paper)
+							.corner_radius(CornerRadius::same(6))
+							.stroke(Stroke::new(1.0_f32, self.palette.line))
+							.inner_margin(Margin::symmetric(8, 3))
+							.show(ui, |ui| {
+								ui.set_max_width(path_bar_w);
+								ui.horizontal(|ui| {
+									ui.spacing_mut().item_spacing.x = 2.0;
+									let cwd = self.tab().cwd.clone();
+									let mut acc = PathBuf::new();
+									for (idx, comp) in cwd.components().enumerate() {
+										acc.push(comp);
+										let target = acc.clone();
+										let label = if idx == 0 {
+											"/".to_string()
+										} else {
+											comp.as_os_str().to_string_lossy().into_owned()
+										};
+										let is_cur = target == cwd;
+										let text = RichText::new(label).size(12.5).color(if is_cur {
+											self.palette.ink
+										} else {
+											self.palette.ink_dim
+										});
+										if ui.add(egui::Button::new(text).frame(false)).clicked() {
+											self.navigate_to(target.clone(), None);
+										}
+										if !is_cur {
+											ui.label(RichText::new("›").size(12.5).color(self.palette.ink_dim));
+										}
+									}
+									ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+										if ui.add(egui::Button::new(RichText::new("✎").size(11.5)).frame(false))
+											.on_hover_text("Edit path (Ctrl+L)")
+											.clicked()
+										{
+											self.path_input = self.tab().cwd.to_string_lossy().into_owned();
+											self.editing_path = true;
+											self.focus_path_input = true;
+										}
 									});
-									if ui.add(egui::Button::new(text).frame(false)).clicked() {
-										self.navigate_to(target.clone(), None);
-									}
-									if !is_cur {
-										ui.label(RichText::new("›").size(12.5).color(self.palette.ink_dim));
-									}
-								}
+								});
 							});
-						});
+					}
 
 					ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-						let yazi_btn = egui::Button::new(
-							RichText::new("Yazi TUI").size(12.0).color(self.palette.on_accent).strong(),
-						)
-						.fill(self.palette.accent);
-						if ui.add(yazi_btn).on_hover_text("Open current folder in terminal Yazi").clicked() {
+						if ui.button("Yazi").on_hover_text("Open current folder in Yazi TUI").clicked() {
 							open_in_terminal_yazi(&self.tab().cwd);
 						}
 
-						if ui.button("↻").on_hover_text("Refresh").clicked() {
-							self.reload_active();
-						}
-						if ui.button("+ Folder").on_hover_text("New folder (A)").clicked() {
-							self.modal = Some(ModalKind::NewEntry { name: String::new(), is_dir: true });
+						if ui.selectable_label(self.show_preview, "Preview").on_hover_text("Toggle preview (F3)").clicked() {
+							self.show_preview = !self.show_preview;
+							self.last_preview_path = None;
 						}
 
-						let hidden_btn = egui::Button::new(
-							RichText::new(".*").color(if self.show_hidden {
-								self.palette.accent
-							} else {
-								self.palette.ink_dim
-							}),
-						);
-						if ui.add(hidden_btn).on_hover_text("Toggle hidden files (.)").clicked() {
-							self.show_hidden = !self.show_hidden;
-							self.reload_active();
+						if ui.selectable_label(self.view_mode == ViewMode::Columns, "Columns").clicked() {
+							self.view_mode = ViewMode::Columns;
+							self.last_preview_path = None;
 						}
-
-						let sort_label = match self.sort_by {
-							SortBy::Name => "Name",
-							SortBy::Size => "Size",
-							SortBy::Modified => "Date",
-						};
-						let dir_arrow = if self.sort_reverse { "↓" } else { "↑" };
-						if ui.button(format!("Sort: {sort_label} {dir_arrow}")).clicked() {
-							self.sort_by = match self.sort_by {
-								SortBy::Name => SortBy::Size,
-								SortBy::Size => SortBy::Modified,
-								SortBy::Modified => SortBy::Name,
-							};
-							self.reload_active();
+						if ui.selectable_label(self.view_mode == ViewMode::List, "List").clicked() {
+							self.view_mode = ViewMode::List;
+						}
+						if ui.selectable_label(self.view_mode == ViewMode::Grid, "Grid").clicked() {
+							self.view_mode = ViewMode::Grid;
 						}
 
 						let resp = ui.add(
 							egui::TextEdit::singleline(&mut self.tab_mut().filter)
-								.desired_width(170.0)
-								.hint_text("Filter files (/)"),
+								.desired_width(130.0)
+								.hint_text("Search (/)"),
 						);
 						if self.focus_filter {
 							resp.request_focus();
@@ -671,11 +721,11 @@ impl TorenYaziApp {
 
 		if self.tabs.len() > 1 {
 			egui::TopBottomPanel::top("tabs")
-				.exact_height(32.0)
+				.exact_height(30.0)
 				.frame(
 					Frame::NONE
 						.fill(self.palette.paper)
-						.inner_margin(Margin::symmetric(12, 4))
+						.inner_margin(Margin::symmetric(10, 4))
 						.stroke(Stroke::new(1.0_f32, self.palette.line)),
 				)
 				.show(ctx, |ui| {
@@ -688,30 +738,17 @@ impl TorenYaziApp {
 								.file_name()
 								.map_or("/".to_string(), |s| s.to_string_lossy().into_owned());
 							let selected = idx == self.active_tab;
-							let tab_fill = if selected { self.palette.surface_alt } else { Color32::TRANSPARENT };
-							let tab_stroke = if selected {
-								Stroke::new(1.0_f32, self.palette.accent.gamma_multiply(0.6))
-							} else {
-								Stroke::new(1.0_f32, self.palette.line)
-							};
 							Frame::NONE
-								.fill(tab_fill)
-								.stroke(tab_stroke)
+								.fill(if selected { self.palette.surface_alt } else { Color32::TRANSPARENT })
+								.stroke(Stroke::new(
+									1.0_f32,
+									if selected { self.palette.accent.gamma_multiply(0.6) } else { self.palette.line },
+								))
 								.corner_radius(CornerRadius::same(6))
 								.inner_margin(Margin::symmetric(8, 2))
 								.show(ui, |ui| {
 									ui.horizontal(|ui| {
-										if ui
-											.add(
-												egui::Button::new(RichText::new(name).size(12.0).color(if selected {
-													self.palette.ink
-												} else {
-													self.palette.ink_dim
-												}))
-												.frame(false),
-											)
-											.clicked()
-										{
+										if ui.add(egui::Button::new(RichText::new(name).size(12.0)).frame(false)).clicked() {
 											switch_to = Some(idx);
 										}
 										if ui.add(egui::Button::new(RichText::new("×").size(12.0)).frame(false)).clicked() {
@@ -744,62 +781,63 @@ impl TorenYaziApp {
 
 	fn render_places(&mut self, ctx: &egui::Context) {
 		egui::SidePanel::left("places")
-			.default_width(190.0)
+			.default_width(185.0)
 			.resizable(false)
 			.frame(
 				Frame::NONE
 					.fill(self.palette.surface)
-					.inner_margin(Margin::symmetric(10, 10))
+					.inner_margin(Margin::symmetric(8, 10))
 					.stroke(Stroke::new(1.0_f32, self.palette.line)),
 			)
 			.show(ctx, |ui| {
-				ui.label(RichText::new("PLACES").size(10.5).strong().color(self.palette.ink_dim));
-				ui.add_space(6.0);
+				ui.label(RichText::new("Places").size(11.5).strong().color(self.palette.ink_dim));
+				ui.add_space(4.0);
 
-				let places: Vec<(&str, &str, Option<PathBuf>)> = vec![
-					("HOME", "Home", dirs::home_dir()),
-					("DESK", "Desktop", dirs::desktop_dir()),
-					("DOCS", "Documents", dirs::document_dir()),
-					("DL", "Downloads", dirs::download_dir()),
-					("PIC", "Pictures", dirs::picture_dir()),
-					("VID", "Videos", dirs::video_dir()),
-					("MUS", "Music", dirs::audio_dir()),
-					("SYS", "Root /", Some(PathBuf::from("/"))),
+				let places: Vec<(&str, Option<PathBuf>)> = vec![
+					("Home", dirs::home_dir()),
+					("Desktop", dirs::desktop_dir()),
+					("Documents", dirs::document_dir()),
+					("Downloads", dirs::download_dir()),
+					("Music", dirs::audio_dir()),
+					("Pictures", dirs::picture_dir()),
+					("Videos", dirs::video_dir()),
 				];
-				for (idx, (badge, label, path_opt)) in places.into_iter().enumerate() {
+				for (label, path_opt) in places {
 					let Some(path) = path_opt else {
 						continue;
 					};
 					let active = self.tab().cwd == path;
-					let resp = self.paint_list_row(
-						ui,
-						("place", idx),
-						badge,
-						if active { self.palette.accent } else { self.palette.ink_dim },
-						label,
-						None,
-						active,
-						false,
-						!active,
-					);
-					if resp.clicked() {
+					if self.paint_sidebar_row(ui, label, active).clicked() {
 						self.navigate_to(path, None);
 					}
 				}
 
-				ui.add_space(16.0);
-				ui.label(RichText::new("ACTIONS").size(10.5).strong().color(self.palette.ink_dim));
-				ui.add_space(6.0);
-				if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("+ New File (a)")).clicked() {
-					self.modal = Some(ModalKind::NewEntry { name: String::new(), is_dir: false });
+				ui.add_space(12.0);
+				ui.label(RichText::new("Devices").size(11.5).strong().color(self.palette.ink_dim));
+				ui.add_space(4.0);
+				let root = PathBuf::from("/");
+				let root_active = self.tab().cwd == root;
+				if self.paint_sidebar_row(ui, "Root /", root_active).clicked() {
+					self.navigate_to(root, None);
 				}
-				if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("+ New Folder (A)")).clicked() {
+
+				ui.add_space(16.0);
+				ui.separator();
+				ui.add_space(6.0);
+				if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("+ New Folder")).clicked() {
 					self.modal = Some(ModalKind::NewEntry { name: String::new(), is_dir: true });
 				}
-				if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("New Tab (Ctrl+T)")).clicked() {
-					let cwd = self.tab().cwd.clone();
-					self.tabs.push(TabState::new(cwd));
-					self.active_tab = self.tabs.len() - 1;
+				if ui.add_sized([ui.available_width(), 28.0], egui::Button::new("+ New File")).clicked() {
+					self.modal = Some(ModalKind::NewEntry { name: String::new(), is_dir: false });
+				}
+				if ui
+					.add_sized(
+						[ui.available_width(), 28.0],
+						egui::Button::new(if self.show_hidden { "Hide Hidden" } else { "Show Hidden" }),
+					)
+					.clicked()
+				{
+					self.show_hidden = !self.show_hidden;
 					self.reload_active();
 				}
 			});
@@ -807,7 +845,7 @@ impl TorenYaziApp {
 
 	fn render_status(&self, ctx: &egui::Context) {
 		egui::TopBottomPanel::bottom("status")
-			.exact_height(28.0)
+			.exact_height(26.0)
 			.frame(
 				Frame::NONE
 					.fill(self.palette.surface)
@@ -818,50 +856,295 @@ impl TorenYaziApp {
 				ui.horizontal_centered(|ui| {
 					let tab = self.tab();
 					let total = tab.filtered_indices().len();
-					let pos = if total == 0 { 0 } else { tab.cursor + 1 };
-					ui.label(
-						RichText::new(format!("{pos}/{total}"))
-							.monospace()
-							.size(11.5)
-							.strong()
-							.color(self.palette.accent),
-					);
+					ui.label(RichText::new(format!("{total} items")).size(11.5).color(self.palette.ink_dim));
 					if !tab.selected.is_empty() {
 						ui.separator();
 						ui.label(
 							RichText::new(format!("{} selected", tab.selected.len()))
-								.monospace()
 								.size(11.5)
 								.color(self.palette.accent),
 						);
 					}
 					if let Some(entry) = tab.current_entry() {
 						ui.separator();
-						ui.label(RichText::new(entry.mode_label()).monospace().size(11.5).color(self.palette.ink_dim));
-						ui.separator();
-						ui.label(RichText::new(entry.size_label()).monospace().size(11.5).color(self.palette.ink_dim));
-						ui.separator();
-						ui.label(RichText::new(entry.modified_label()).monospace().size(11.5).color(self.palette.ink_dim));
+						ui.label(
+							RichText::new(format!("\"{}\" ({})", entry.name, entry.size_label()))
+								.size(11.5)
+								.color(self.palette.ink_dim),
+						);
 					}
 					ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
 						if let Some(msg) = &self.status_msg {
 							ui.label(RichText::new(msg).size(11.5).color(self.palette.accent));
 						} else if let Some(cb) = &self.clipboard {
-							let op = if cb.cut { "CUT" } else { "YANK" };
+							let op = if cb.cut { "CUT" } else { "COPIED" };
 							ui.label(
-								RichText::new(format!("{op}: {} item(s) — press p to paste", cb.paths.len()))
-									.monospace()
+								RichText::new(format!("{op}: {} item(s) — Ctrl+V / p to paste", cb.paths.len()))
 									.size(11.5)
 									.color(self.palette.warning),
 							);
-						} else {
-							ui.label(
-								RichText::new("j/k move · h/l nav · Space select · y/x/p copy/cut/paste · / filter")
-									.size(11.0)
-									.color(self.palette.ink_dim),
-							);
 						}
 					});
+				});
+			});
+	}
+
+	fn attach_entry_interactions(&mut self, resp: &egui::Response, vis_idx: usize, entry: &FileEntry) {
+		if resp.clicked() {
+			self.tab_mut().cursor = vis_idx;
+		}
+		if resp.double_clicked() {
+			self.tab_mut().cursor = vis_idx;
+			self.activate_current();
+		}
+		resp.context_menu(|ui| {
+			if ui.button("Open").clicked() {
+				self.tab_mut().cursor = vis_idx;
+				self.activate_current();
+				ui.close_menu();
+			}
+			if ui.button("Copy").clicked() {
+				self.clipboard = Some(Clipboard { cut: false, paths: vec![entry.path.clone()] });
+				ui.close_menu();
+			}
+			if ui.button("Cut").clicked() {
+				self.clipboard = Some(Clipboard { cut: true, paths: vec![entry.path.clone()] });
+				ui.close_menu();
+			}
+			if ui.button("Rename").clicked() {
+				self.modal = Some(ModalKind::Rename {
+					target: entry.path.clone(),
+					name: entry.name.clone(),
+				});
+				ui.close_menu();
+			}
+			if ui.button(RichText::new("Move to Trash").color(self.palette.danger)).clicked() {
+				self.modal = Some(ModalKind::ConfirmDelete { targets: vec![entry.path.clone()] });
+				ui.close_menu();
+			}
+		});
+	}
+
+	fn render_grid_view(&mut self, ui: &mut egui::Ui) {
+		if let Some(err) = self.tab().load_error.clone() {
+			ui.label(RichText::new(err).color(self.palette.danger));
+			return;
+		}
+		let visible = self.tab().filtered_indices();
+		let cursor = self.tab().cursor;
+		let entries = self.tab().entries.clone();
+		let selected_set = self.tab().selected.clone();
+
+		let cols = ((ui.available_width() - 12.0) / 112.0).floor().max(1.0) as usize;
+		ScrollArea::vertical().id_salt("grid_scroll").show(ui, |ui| {
+			for chunk in visible.chunks(cols).enumerate() {
+				let (row_idx, slice) = chunk;
+				ui.horizontal(|ui| {
+					ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+					for (col_idx, &entry_idx) in slice.iter().enumerate() {
+						let vis_idx = row_idx * cols + col_idx;
+						let entry = &entries[entry_idx];
+						let is_cur = vis_idx == cursor;
+						let is_marked = selected_set.contains(&entry.path);
+						let resp = self.paint_grid_tile(ui, entry, is_cur, is_marked);
+						if is_cur {
+							resp.scroll_to_me(Some(Align::Center));
+						}
+						self.attach_entry_interactions(&resp, vis_idx, entry);
+					}
+				});
+				ui.add_space(4.0);
+			}
+		});
+	}
+
+	fn render_list_view(&mut self, ui: &mut egui::Ui) {
+		if let Some(err) = self.tab().load_error.clone() {
+			ui.label(RichText::new(err).color(self.palette.danger));
+			return;
+		}
+		// Sortable column header like Nemo
+		ui.horizontal(|ui| {
+			let w = ui.available_width();
+			let name_w = (w * 0.54).max(160.0);
+			let size_w = (w * 0.16).max(70.0);
+			if ui.add_sized([name_w, 24.0], egui::Button::new("Name").frame(false)).clicked() {
+				if self.sort_by == SortBy::Name {
+					self.sort_reverse = !self.sort_reverse;
+				} else {
+					self.sort_by = SortBy::Name;
+					self.sort_reverse = false;
+				}
+				self.reload_active();
+			}
+			if ui.add_sized([size_w, 24.0], egui::Button::new("Size").frame(false)).clicked() {
+				if self.sort_by == SortBy::Size {
+					self.sort_reverse = !self.sort_reverse;
+				} else {
+					self.sort_by = SortBy::Size;
+					self.sort_reverse = false;
+				}
+				self.reload_active();
+			}
+			if ui.add(egui::Button::new("Date Modified").frame(false)).clicked() {
+				if self.sort_by == SortBy::Modified {
+					self.sort_reverse = !self.sort_reverse;
+				} else {
+					self.sort_by = SortBy::Modified;
+					self.sort_reverse = false;
+				}
+				self.reload_active();
+			}
+		});
+		ui.separator();
+
+		let visible = self.tab().filtered_indices();
+		let cursor = self.tab().cursor;
+		let entries = self.tab().entries.clone();
+		let selected_set = self.tab().selected.clone();
+
+		ScrollArea::vertical().id_salt("list_scroll").show(ui, |ui| {
+			for (vis_idx, &entry_idx) in visible.iter().enumerate() {
+				let entry = &entries[entry_idx];
+				let is_cur = vis_idx == cursor;
+				let is_marked = selected_set.contains(&entry.path);
+				let icon = entry_icon(entry.is_dir, entry.is_symlink, entry.mode, &entry.path);
+				let meta = format!("{:>9}   {}", entry.size_label(), entry.modified_label());
+				let resp = self.paint_icon_row(ui, icon, &entry.name, Some(&meta), is_cur, is_marked, false);
+				if is_cur {
+					resp.scroll_to_me(Some(Align::Center));
+				}
+				self.attach_entry_interactions(&resp, vis_idx, entry);
+			}
+		});
+	}
+
+	fn render_columns_view(&mut self, ui: &mut egui::Ui) {
+		let avail = ui.available_size();
+		let gap = 8.0;
+		let parent_w = (avail.x * 0.20).max(120.0);
+		let current_w = (avail.x * 0.42).max(200.0);
+		let preview_w = (avail.x - parent_w - current_w - gap * 2.0).max(180.0);
+
+		ui.horizontal_top(|ui| {
+			ui.spacing_mut().item_spacing.x = gap;
+			Frame::NONE
+				.fill(self.palette.surface)
+				.corner_radius(CornerRadius::same(8))
+				.stroke(Stroke::new(1.0_f32, self.palette.line))
+				.inner_margin(Margin::same(6))
+				.show(ui, |ui| {
+					ui.set_min_size(Vec2::new(parent_w - 12.0, avail.y - 12.0));
+					ui.set_max_width(parent_w - 12.0);
+					ScrollArea::vertical().id_salt("parent_scroll").show(ui, |ui| {
+						let cur_cwd = self.tab().cwd.clone();
+						for entry in self.tab().parent_entries.clone() {
+							let active = entry.path == cur_cwd;
+							let icon = entry_icon(entry.is_dir, entry.is_symlink, entry.mode, &entry.path);
+							let resp = self.paint_icon_row(ui, icon, &entry.name, None, active, false, !active);
+							if resp.clicked() && entry.is_dir {
+								self.navigate_to(entry.path, None);
+							}
+						}
+					});
+				});
+
+			Frame::NONE
+				.fill(self.palette.surface)
+				.corner_radius(CornerRadius::same(8))
+				.stroke(Stroke::new(1.0_f32, self.palette.line))
+				.inner_margin(Margin::same(6))
+				.show(ui, |ui| {
+					ui.set_min_size(Vec2::new(current_w - 12.0, avail.y - 12.0));
+					ui.set_max_width(current_w - 12.0);
+					let visible = self.tab().filtered_indices();
+					let cursor = self.tab().cursor;
+					let entries = self.tab().entries.clone();
+					let selected_set = self.tab().selected.clone();
+					ScrollArea::vertical().id_salt("col_cur_scroll").show(ui, |ui| {
+						for (vis_idx, &entry_idx) in visible.iter().enumerate() {
+							let entry = &entries[entry_idx];
+							let is_cur = vis_idx == cursor;
+							let is_marked = selected_set.contains(&entry.path);
+							let icon = entry_icon(entry.is_dir, entry.is_symlink, entry.mode, &entry.path);
+							let size_str = entry.size_label();
+							let resp = self.paint_icon_row(ui, icon, &entry.name, Some(&size_str), is_cur, is_marked, false);
+							if is_cur {
+								resp.scroll_to_me(Some(Align::Center));
+							}
+							self.attach_entry_interactions(&resp, vis_idx, entry);
+						}
+					});
+				});
+
+			self.render_preview_pane(ui, preview_w, avail.y);
+		});
+	}
+
+	fn render_preview_pane(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
+		Frame::NONE
+			.fill(self.palette.surface)
+			.corner_radius(CornerRadius::same(8))
+			.stroke(Stroke::new(1.0_f32, self.palette.line))
+			.inner_margin(Margin::same(10))
+			.show(ui, |ui| {
+				ui.set_min_size(Vec2::new((width - 20.0).max(120.0), (height - 20.0).max(120.0)));
+				ui.set_max_width((width - 20.0).max(120.0));
+
+				if let Some(entry) = self.tab().current_entry().cloned() {
+					ui.label(RichText::new(&entry.name).size(14.0).strong().color(self.palette.ink));
+					ui.label(
+						RichText::new(format!("{} · {} · {}", entry.size_label(), entry.mode_label(), entry.modified_label()))
+							.monospace()
+							.size(11.0)
+							.color(self.palette.ink_dim),
+					);
+					ui.separator();
+				}
+
+				ScrollArea::both().id_salt("preview_scroll").show(ui, |ui| match &self.preview_kind {
+					PreviewKind::Empty => {
+						ui.label(RichText::new("No preview").color(self.palette.ink_dim));
+					}
+					PreviewKind::Directory(items) => {
+						for item in items {
+							let icon = if item.is_dir { IconKind::Folder } else { IconKind::GenericFile };
+							let _ = self.paint_icon_row(ui, icon, &item.name, None, false, false, !item.is_dir);
+						}
+					}
+					PreviewKind::Image { size, .. } => {
+						if let Some(tex) = &self.preview_texture {
+							let tex_size = tex.size_vec2();
+							let max_w = (width - 36.0).max(64.0);
+							let max_h = (height - 120.0).max(64.0);
+							let scale = (max_w / tex_size.x).min(max_h / tex_size.y).min(1.0);
+							ui.add(egui::Image::new(tex).fit_to_exact_size(tex_size * scale).sense(Sense::hover()));
+							ui.label(RichText::new(format!("{} × {} px", size[0], size[1])).size(11.0).color(self.palette.ink_dim));
+						}
+					}
+					PreviewKind::Text(lines) => {
+						for (line_no, spans) in lines.iter().enumerate() {
+							ui.horizontal(|ui| {
+								ui.spacing_mut().item_spacing.x = 0.0;
+								ui.label(
+									RichText::new(format!("{:>4}  ", line_no + 1))
+										.monospace()
+										.size(11.5)
+										.color(self.palette.ink_dim.gamma_multiply(0.55)),
+								);
+								for span in spans {
+									let c = Color32::from_rgb(span.color[0], span.color[1], span.color[2]);
+									ui.label(RichText::new(&span.text).monospace().size(12.0).color(c));
+								}
+							});
+						}
+					}
+					PreviewKind::Binary(msg) => {
+						ui.label(RichText::new(msg).monospace().color(self.palette.ink_dim));
+					}
+					PreviewKind::Error(err) => {
+						ui.label(RichText::new(err).color(self.palette.danger));
+					}
 				});
 			});
 	}
@@ -875,7 +1158,7 @@ impl TorenYaziApp {
 			ModalKind::NewEntry { is_dir: true, .. } => "New Folder",
 			ModalKind::NewEntry { is_dir: false, .. } => "New File",
 			ModalKind::Rename { .. } => "Rename",
-			ModalKind::ConfirmDelete { .. } => "Delete / Trash",
+			ModalKind::ConfirmDelete { .. } => "Move to Trash",
 		};
 		egui::Window::new(title)
 			.collapsible(false)
@@ -954,128 +1237,6 @@ impl TorenYaziApp {
 		}
 		self.modal = if close { None } else { Some(modal) };
 	}
-
-	fn render_preview_pane(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
-		Frame::NONE
-			.fill(self.palette.surface)
-			.corner_radius(CornerRadius::same(8))
-			.stroke(Stroke::new(1.0_f32, self.palette.line))
-			.inner_margin(Margin::same(12))
-			.show(ui, |ui| {
-				ui.set_min_size(Vec2::new((width - 24.0).max(120.0), (height - 24.0).max(120.0)));
-
-				if let Some(entry) = self.tab().current_entry().cloned() {
-					let (badge, badge_color) = self.badge_for(&entry);
-					ui.horizontal(|ui| {
-						Frame::NONE
-							.fill(badge_color.gamma_multiply(0.18))
-							.corner_radius(CornerRadius::same(4))
-							.inner_margin(Margin::symmetric(6, 2))
-							.show(ui, |ui| {
-								ui.label(RichText::new(badge).monospace().size(10.5).strong().color(badge_color));
-							});
-						ui.label(RichText::new(&entry.name).size(14.5).strong().color(self.palette.ink));
-					});
-					ui.add_space(2.0);
-					ui.horizontal(|ui| {
-						ui.label(
-							RichText::new(format!("{}  ·  {}  ·  {}", entry.size_label(), entry.mode_label(), entry.modified_label()))
-								.monospace()
-								.size(11.0)
-								.color(self.palette.ink_dim),
-						);
-						ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-							if ui.small_button("Open").clicked() {
-								self.activate_current();
-							}
-						});
-					});
-					ui.separator();
-				}
-
-				ScrollArea::both().id_salt("preview_scroll").show(ui, |ui| match &self.preview_kind {
-					PreviewKind::Empty => {
-						ui.add_space(24.0);
-						ui.label(RichText::new("Select a file or folder to preview").color(self.palette.ink_dim));
-					}
-					PreviewKind::Directory(items) => {
-						if items.is_empty() {
-							ui.label(RichText::new("Empty directory").color(self.palette.ink_dim));
-						} else {
-							for (idx, item) in items.iter().enumerate() {
-								let badge = if item.is_dir { "DIR" } else { "FILE" };
-								let color = if item.is_dir { self.palette.accent } else { self.palette.ink_dim };
-								let _ = self.paint_list_row(
-									ui,
-									("prev_dir", idx),
-									badge,
-									color,
-									&item.name,
-									None,
-									false,
-									false,
-									!item.is_dir,
-								);
-							}
-						}
-					}
-					PreviewKind::Image { size, .. } => {
-						if let Some(tex) = &self.preview_texture {
-							let tex_size = tex.size_vec2();
-							let max_w = (width - 40.0).max(64.0);
-							let max_h = (height - 130.0).max(64.0);
-							let scale = (max_w / tex_size.x).min(max_h / tex_size.y).min(1.0);
-							Frame::NONE
-								.fill(self.palette.paper)
-								.corner_radius(CornerRadius::same(6))
-								.stroke(Stroke::new(1.0_f32, self.palette.line))
-								.inner_margin(Margin::same(8))
-								.show(ui, |ui| {
-									ui.add(egui::Image::new(tex).fit_to_exact_size(tex_size * scale).sense(Sense::hover()));
-								});
-							ui.add_space(4.0);
-							ui.label(
-								RichText::new(format!("{} × {} px", size[0], size[1]))
-									.monospace()
-									.size(11.0)
-									.color(self.palette.ink_dim),
-							);
-						}
-					}
-					PreviewKind::Text(lines) => {
-						Frame::NONE
-							.fill(self.palette.paper)
-							.corner_radius(CornerRadius::same(6))
-							.stroke(Stroke::new(1.0_f32, self.palette.line))
-							.inner_margin(Margin::same(8))
-							.show(ui, |ui| {
-								for (line_no, spans) in lines.iter().enumerate() {
-									ui.horizontal(|ui| {
-										ui.spacing_mut().item_spacing.x = 0.0;
-										ui.label(
-											RichText::new(format!("{:>4}  ", line_no + 1))
-												.monospace()
-												.size(11.5)
-												.color(self.palette.ink_dim.gamma_multiply(0.55)),
-										);
-										for span in spans {
-											let c = Color32::from_rgb(span.color[0], span.color[1], span.color[2]);
-											ui.label(RichText::new(&span.text).monospace().size(12.0).color(c));
-										}
-									});
-								}
-							});
-					}
-					PreviewKind::Binary(msg) => {
-						ui.add_space(16.0);
-						ui.label(RichText::new(msg).monospace().color(self.palette.ink_dim));
-					}
-					PreviewKind::Error(err) => {
-						ui.label(RichText::new(err).color(self.palette.danger));
-					}
-				});
-			});
-	}
 }
 
 impl eframe::App for TorenYaziApp {
@@ -1091,151 +1252,56 @@ impl eframe::App for TorenYaziApp {
 		egui::CentralPanel::default()
 			.frame(Frame::NONE.fill(self.palette.paper).inner_margin(Margin::same(10)))
 			.show(ctx, |ui| {
-				let avail = ui.available_size();
-				let gap = 10.0;
-				let parent_w = (avail.x * 0.18).max(130.0);
-				let current_w = (avail.x * 0.43).max(240.0);
-				let preview_w = (avail.x - parent_w - current_w - gap * 2.0).max(200.0);
-
-				ui.horizontal_top(|ui| {
-					ui.spacing_mut().item_spacing.x = gap;
-
-					// 1. Parent pane
-					Frame::NONE
-						.fill(self.palette.surface)
-						.corner_radius(CornerRadius::same(8))
-						.stroke(Stroke::new(1.0_f32, self.palette.line))
-						.inner_margin(Margin::same(8))
-						.show(ui, |ui| {
-							ui.set_min_size(Vec2::new(parent_w - 16.0, avail.y - 16.0));
-							ui.set_max_width(parent_w - 16.0);
-							ui.label(RichText::new("PARENT").size(10.5).strong().color(self.palette.ink_dim));
-							ui.add_space(4.0);
-							ScrollArea::vertical().id_salt("parent_scroll").show(ui, |ui| {
-								let cur_cwd = self.tab().cwd.clone();
-								let parent_entries = self.tab().parent_entries.clone();
-								for (idx, entry) in parent_entries.into_iter().enumerate() {
-									let active = entry.path == cur_cwd;
-									let (badge, badge_color) = self.badge_for(&entry);
-									let resp = self.paint_list_row(
-										ui,
-										("parent", idx),
-										badge,
-										badge_color,
-										&entry.name,
-										None,
-										active,
-										false,
-										!active,
-									);
-									if resp.clicked() && entry.is_dir {
-										self.navigate_to(entry.path, None);
-									}
-								}
-							});
-						});
-
-					// 2. Current pane
-					Frame::NONE
-						.fill(self.palette.surface)
-						.corner_radius(CornerRadius::same(8))
-						.stroke(Stroke::new(1.0_f32, self.palette.line))
-						.inner_margin(Margin::same(8))
-						.show(ui, |ui| {
-							ui.set_min_size(Vec2::new(current_w - 16.0, avail.y - 16.0));
-							ui.set_max_width(current_w - 16.0);
-
-							let dir_title = self
-								.tab()
-								.cwd
-								.file_name()
-								.map_or("/".to_string(), |s| s.to_string_lossy().into_owned());
-							let visible = self.tab().filtered_indices();
-							ui.horizontal(|ui| {
-								ui.label(RichText::new(dir_title).size(12.5).strong().color(self.palette.ink));
-								ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-									ui.label(
-										RichText::new(format!("{} items", visible.len()))
-											.monospace()
-											.size(11.0)
-											.color(self.palette.ink_dim),
-									);
-								});
-							});
-							ui.add_space(4.0);
-
-							if let Some(err) = self.tab().load_error.clone() {
-								ui.label(RichText::new(err).color(self.palette.danger));
-								return;
-							}
-							let cursor = self.tab().cursor;
-							let entries = self.tab().entries.clone();
-							let selected_set = self.tab().selected.clone();
-
-							ScrollArea::vertical().id_salt("current_scroll").show(ui, |ui| {
-								for (vis_idx, &entry_idx) in visible.iter().enumerate() {
-									let entry = &entries[entry_idx];
-									let is_cur = vis_idx == cursor;
-									let is_marked = selected_set.contains(&entry.path);
-									let (badge, badge_color) = self.badge_for(entry);
-									let size_str = entry.size_label();
-									let row_resp = self.paint_list_row(
-										ui,
-										("cur", vis_idx),
-										badge,
-										badge_color,
-										&entry.name,
-										Some(&size_str),
-										is_cur,
-										is_marked,
-										false,
-									);
-
-									if is_cur {
-										row_resp.scroll_to_me(Some(Align::Center));
-									}
-									if row_resp.clicked() {
-										self.tab_mut().cursor = vis_idx;
-									}
-									if row_resp.double_clicked() {
-										self.tab_mut().cursor = vis_idx;
-										self.activate_current();
-									}
-									row_resp.context_menu(|ui| {
-										if ui.button("Open").clicked() {
-											self.tab_mut().cursor = vis_idx;
-											self.activate_current();
-											ui.close_menu();
-										}
-										if ui.button("Copy (y)").clicked() {
-											self.clipboard = Some(Clipboard { cut: false, paths: vec![entry.path.clone()] });
-											ui.close_menu();
-										}
-										if ui.button("Cut (x)").clicked() {
-											self.clipboard = Some(Clipboard { cut: true, paths: vec![entry.path.clone()] });
-											ui.close_menu();
-										}
-										if ui.button("Rename (r)").clicked() {
-											self.modal = Some(ModalKind::Rename {
-												target: entry.path.clone(),
-												name: entry.name.clone(),
-											});
-											ui.close_menu();
-										}
-										if ui.button(RichText::new("Trash (d)").color(self.palette.danger)).clicked() {
-											self.modal = Some(ModalKind::ConfirmDelete { targets: vec![entry.path.clone()] });
-											ui.close_menu();
-										}
-									});
-								}
-							});
-						});
-
-					// 3. Preview pane
-					self.render_preview_pane(ui, preview_w, avail.y);
-				});
+				if self.view_mode == ViewMode::Columns {
+					self.render_columns_view(ui);
+				} else if self.show_preview {
+					let avail = ui.available_size();
+					let main_w = (avail.x * 0.64).max(300.0);
+					let prev_w = (avail.x - main_w - 10.0).max(180.0);
+					ui.horizontal_top(|ui| {
+						ui.allocate_ui_with_layout(
+							Vec2::new(main_w, avail.y),
+							Layout::top_down(Align::LEFT),
+							|ui| match self.view_mode {
+								ViewMode::Grid => self.render_grid_view(ui),
+								ViewMode::List => self.render_list_view(ui),
+								ViewMode::Columns => {}
+							},
+						);
+						self.render_preview_pane(ui, prev_w, avail.y);
+					});
+				} else {
+					match self.view_mode {
+						ViewMode::Grid => self.render_grid_view(ui),
+						ViewMode::List => self.render_list_view(ui),
+						ViewMode::Columns => {}
+					}
+				}
 			});
 
 		self.render_modal(ctx);
 	}
+}
+
+fn ellipsize(
+	painter: &egui::Painter,
+	text: &str,
+	font: FontId,
+	color: Color32,
+	max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+	let g = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+	if g.size().x <= max_w {
+		return g;
+	}
+	let mut clipped: String = text.chars().take(48).collect();
+	while clipped.len() > 1 {
+		clipped.pop();
+		let cand = format!("{clipped}…");
+		let g2 = painter.layout_no_wrap(cand, font.clone(), color);
+		if g2.size().x <= max_w {
+			return g2;
+		}
+	}
+	g
 }

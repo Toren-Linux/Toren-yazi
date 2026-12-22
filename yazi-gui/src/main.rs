@@ -1,5 +1,6 @@
 mod app;
 mod fs_worker;
+mod icons;
 mod preview;
 mod theme;
 
