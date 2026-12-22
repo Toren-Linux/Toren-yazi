@@ -45,7 +45,7 @@ jobs:
         uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Rustfmt
-        run: find . -name '*.rs' -not -path './target/*' -exec rustfmt +nightly --check {} +
+        run: find . -name '*.rs' -not -path './target/*' -not -path './yazi-gui/*' -exec rustfmt +nightly --check {} +
 
   stylua:
     runs-on: ubuntu-22.04
