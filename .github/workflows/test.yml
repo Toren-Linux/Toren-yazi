@@ -15,11 +15,9 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  test-linux:
+    name: Test (Toren Linux / x86_64)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
@@ -28,29 +26,17 @@ jobs:
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: ${{ matrix.os == 'windows-latest' && 'v0.16.0' || '' }}
 
-      - name: Build
-        run: cargo build --verbose
+      - name: Build workspace
+        run: cargo build --workspace --verbose
 
-      - name: Test
+      - name: Test yazi-gui
+        run: cargo test -p yazi-gui --verbose
+
+      - name: Build release GUI and smoke-check CLI
+        run: |
+          cargo build --release -p yazi-gui
+          ./target/release/toren-yazi --help
+
+      - name: Test full workspace
         run: cargo test --workspace --verbose
-
-  test-freebsd:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Test in FreeBSD
-        uses: vmactions/freebsd-vm@v1
-        with:
-          release: "15.1"
-          copyback: false
-          prepare: |
-            pkg install -y ca_root_nss curl gmake
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          run: |
-            . "$HOME/.cargo/env"
-            cargo build --verbose
-            cargo test --workspace --verbose

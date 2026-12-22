@@ -555,3 +555,63 @@ pub fn compress_items(
 		.map_err(|e| format!("Failed to run tar: {e}"))?;
 	if st.success() { Ok(()) } else { Err(format!("tar exited with status {st}")) }
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn natsort_orders_numbers_naturally() {
+		assert_eq!(natsort(b"file2.txt", b"file10.txt", true), Ordering::Less);
+		assert_eq!(natsort(b"img10", b"img2", true), Ordering::Greater);
+	}
+
+	#[test]
+	fn archive_detection_works() {
+		assert!(is_archive_path(Path::new("backup.tar.gz")));
+		assert!(is_archive_path(Path::new("photos.ZIP")));
+		assert!(is_archive_path(Path::new("data.tar.zst")));
+		assert!(!is_archive_path(Path::new("notes.txt")));
+	}
+
+	#[test]
+	fn compress_and_extract_tar_gz_roundtrip() {
+		let base = std::env::temp_dir().join(format!("toren_yazi_test_{}", std::process::id()));
+		let src_dir = base.join("src");
+		let out_dir = base.join("out");
+		let _ = fs::remove_dir_all(&base);
+		fs::create_dir_all(&src_dir).unwrap();
+		fs::create_dir_all(&out_dir).unwrap();
+
+		let sample = src_dir.join("hello.txt");
+		fs::write(&sample, b"toren-yazi").unwrap();
+		compress_items(&[sample], &src_dir, "bundle.tar.gz").unwrap();
+		let archive = src_dir.join("bundle.tar.gz");
+		assert!(archive.exists());
+
+		extract_archive(&archive, &out_dir).unwrap();
+		let extracted = fs::read(out_dir.join("hello.txt")).unwrap();
+		assert_eq!(extracted, b"toren-yazi");
+
+		let _ = fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn move_refuses_existing_or_self() {
+		let base = std::env::temp_dir().join(format!("toren_yazi_mv_{}", std::process::id()));
+		let dir_a = base.join("a");
+		let dir_b = base.join("b");
+		let _ = fs::remove_dir_all(&base);
+		fs::create_dir_all(&dir_a).unwrap();
+		fs::create_dir_all(&dir_b).unwrap();
+
+		assert!(copy_or_move_items(&[dir_a.clone()], &dir_a, true).is_err());
+
+		let f = base.join("item.txt");
+		fs::write(&f, b"1").unwrap();
+		fs::write(dir_b.join("item.txt"), b"2").unwrap();
+		assert!(copy_or_move_items(&[f], &dir_b, true).is_err());
+
+		let _ = fs::remove_dir_all(&base);
+	}
+}
