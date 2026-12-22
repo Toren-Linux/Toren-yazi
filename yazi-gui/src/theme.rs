@@ -15,9 +15,12 @@ pub struct TorenPalette {
 	pub accent: Color32,
 	pub on_accent: Color32,
 	pub danger: Color32,
+	#[allow(dead_code)]
 	pub success: Color32,
 	pub warning: Color32,
+	#[allow(dead_code)]
 	pub purple: Color32,
+	#[allow(dead_code)]
 	pub teal: Color32,
 }
 
@@ -67,7 +70,8 @@ impl TorenPalette {
 		if let Some(c) = json.get("surface_container").and_then(|v| v.as_str()).and_then(parse_hex) {
 			pal.surface = c;
 		}
-		if let Some(c) = json.get("surface_container_high").and_then(|v| v.as_str()).and_then(parse_hex) {
+		if let Some(c) = json.get("surface_container_high").and_then(|v| v.as_str()).and_then(parse_hex)
+		{
 			pal.surface_alt = c;
 		}
 		pal

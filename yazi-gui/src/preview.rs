@@ -24,10 +24,7 @@ pub struct HighlightSpan {
 pub enum PreviewKind {
 	Empty,
 	Directory(Vec<FileEntry>),
-	Image {
-		size: [usize; 2],
-		rgba: Vec<u8>,
-	},
+	Image { size: [usize; 2], rgba: Vec<u8> },
 	Text(Vec<Vec<HighlightSpan>>),
 	Binary(String),
 	Error(String),
@@ -47,7 +44,13 @@ pub struct PreviewResult {
 	pub kind: PreviewKind,
 }
 
-pub fn spawn_preview(rt: &Runtime, tx: mpsc::Sender<PreviewResult>, generation: u64, path: PathBuf, show_hidden: bool) {
+pub fn spawn_preview(
+	rt: &Runtime,
+	tx: mpsc::Sender<PreviewResult>,
+	generation: u64,
+	path: PathBuf,
+	show_hidden: bool,
+) {
 	rt.spawn_blocking(move || {
 		let kind = build_preview(&path, show_hidden);
 		let _ = tx.send(PreviewResult { generation, path, kind });

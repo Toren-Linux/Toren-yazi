@@ -20,9 +20,16 @@ pub enum IconKind {
 	Music,
 	Videos,
 	Drive,
+	Trash,
 }
 
-pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, accent: Color32, ink_dim: Color32) {
+pub fn paint_icon(
+	painter: &Painter,
+	rect: Rect,
+	kind: IconKind,
+	accent: Color32,
+	ink_dim: Color32,
+) {
 	let c = rect.center();
 	let s = rect.width().min(rect.height());
 
@@ -39,7 +46,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, accent: Color32
 			let body = Rect::from_min_size(pos2(left, top + h * 0.14), Vec2::new(w, h * 0.86));
 			painter.rect_filled(body, CornerRadius::same((s * 0.1) as u8), accent);
 			// Subtle top highlight
-			let hi = Rect::from_min_size(pos2(left + 1.0, top + h * 0.16), Vec2::new(w - 2.0, (h * 0.12).max(1.5)));
+			let hi = Rect::from_min_size(
+				pos2(left + 1.0, top + h * 0.16),
+				Vec2::new(w - 2.0, (h * 0.12).max(1.5)),
+			);
 			painter.rect_filled(hi, CornerRadius::ZERO, Color32::from_white_alpha(45));
 		}
 		IconKind::Home => {
@@ -69,8 +79,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, accent: Color32
 		IconKind::Downloads => {
 			let stroke = Stroke::new((s * 0.09).max(1.4), accent);
 			painter.line_segment([pos2(c.x, c.y - s * 0.30), pos2(c.x, c.y + s * 0.14)], stroke);
-			painter.line_segment([pos2(c.x - s * 0.18, c.y - s * 0.02), pos2(c.x, c.y + s * 0.16)], stroke);
-			painter.line_segment([pos2(c.x + s * 0.18, c.y - s * 0.02), pos2(c.x, c.y + s * 0.16)], stroke);
+			painter
+				.line_segment([pos2(c.x - s * 0.18, c.y - s * 0.02), pos2(c.x, c.y + s * 0.16)], stroke);
+			painter
+				.line_segment([pos2(c.x + s * 0.18, c.y - s * 0.02), pos2(c.x, c.y + s * 0.16)], stroke);
 			painter.line_segment(
 				[pos2(c.x - s * 0.28, c.y + s * 0.30), pos2(c.x + s * 0.28, c.y + s * 0.30)],
 				stroke,
@@ -81,6 +93,33 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, accent: Color32
 			let box_r = Rect::from_center_size(c, Vec2::new(s * 0.72, s * 0.44));
 			painter.rect_stroke(box_r, CornerRadius::same(3), stroke, eframe::egui::StrokeKind::Inside);
 			painter.circle_filled(pos2(box_r.right() - s * 0.14, c.y), (s * 0.06).max(1.5), accent);
+		}
+		IconKind::Trash => {
+			let stroke = Stroke::new((s * 0.08).max(1.3), accent);
+			// Lid
+			painter.line_segment(
+				[pos2(c.x - s * 0.30, c.y - s * 0.22), pos2(c.x + s * 0.30, c.y - s * 0.22)],
+				stroke,
+			);
+			painter.line_segment(
+				[pos2(c.x - s * 0.12, c.y - s * 0.32), pos2(c.x + s * 0.12, c.y - s * 0.32)],
+				stroke,
+			);
+			// Bin
+			let bin = Rect::from_min_max(
+				pos2(c.x - s * 0.24, c.y - s * 0.18),
+				pos2(c.x + s * 0.24, c.y + s * 0.32),
+			);
+			painter.rect_stroke(bin, CornerRadius::same(2), stroke, eframe::egui::StrokeKind::Inside);
+			// Vertical ribs
+			painter.line_segment(
+				[pos2(c.x - s * 0.08, c.y - s * 0.08), pos2(c.x - s * 0.08, c.y + s * 0.22)],
+				stroke,
+			);
+			painter.line_segment(
+				[pos2(c.x + s * 0.08, c.y - s * 0.08), pos2(c.x + s * 0.08, c.y + s * 0.22)],
+				stroke,
+			);
 		}
 		_ => {
 			// Document page silhouette
@@ -137,7 +176,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, accent: Color32
 					let lx1 = page.left() + w * 0.22;
 					let lx2 = page.right() - w * 0.22;
 					painter.line_segment([pos2(lx1, c.y - h * 0.04), pos2(lx2, c.y - h * 0.04)], line_stroke);
-					painter.line_segment([pos2(lx1, c.y + h * 0.14), pos2(lx2 - w * 0.14, c.y + h * 0.14)], line_stroke);
+					painter.line_segment(
+						[pos2(lx1, c.y + h * 0.14), pos2(lx2 - w * 0.14, c.y + h * 0.14)],
+						line_stroke,
+					);
 				}
 			}
 		}
@@ -153,6 +195,7 @@ pub fn sidebar_icon(label: &str) -> IconKind {
 		"Videos" => IconKind::Videos,
 		"Music" => IconKind::Music,
 		"Root /" => IconKind::Drive,
+		"Trash" => IconKind::Trash,
 		_ => IconKind::Folder,
 	}
 }
@@ -169,7 +212,9 @@ pub fn entry_icon(is_dir: bool, is_symlink: bool, mode: u32, path: &std::path::P
 		"png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" => IconKind::Image,
 		"mp4" | "mkv" | "webm" | "mov" | "avi" => IconKind::Video,
 		"mp3" | "flac" | "wav" | "ogg" | "opus" => IconKind::Audio,
-		"rs" | "py" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "go" | "sh" => IconKind::Code,
+		"rs" | "py" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "go" | "sh" => {
+			IconKind::Code
+		}
 		"json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "conf" => IconKind::Config,
 		"zip" | "tar" | "gz" | "xz" | "zst" | "7z" | "rar" => IconKind::Archive,
 		"pdf" | "doc" | "docx" | "epub" | "md" | "txt" => IconKind::Document,
@@ -186,6 +231,8 @@ pub enum ToolbarIcon {
 	Grid,
 	List,
 	Columns,
+	Search,
+	Eye,
 }
 
 pub fn paint_toolbar_icon(painter: &Painter, rect: Rect, icon: ToolbarIcon, color: Color32) {
@@ -225,12 +272,43 @@ pub fn paint_toolbar_icon(painter: &Painter, rect: Rect, icon: ToolbarIcon, colo
 			let h = s * 0.78;
 			let top = c.y - h * 0.5;
 			for i in 0..3 {
-				let col_r = Rect::from_min_size(
-					pos2(start_x + i as f32 * (col_w + gap), top),
-					Vec2::new(col_w, h),
-				);
+				let col_r =
+					Rect::from_min_size(pos2(start_x + i as f32 * (col_w + gap), top), Vec2::new(col_w, h));
 				painter.rect_filled(col_r, CornerRadius::same(1), color);
 			}
+		}
+		ToolbarIcon::Search => {
+			let r = s * 0.34;
+			let center = pos2(c.x - s * 0.08, c.y - s * 0.08);
+			let stroke = Stroke::new((s * 0.13).max(1.5), color);
+			painter.circle_stroke(center, r, stroke);
+			let handle_start = pos2(center.x + r * 0.72, center.y + r * 0.72);
+			let handle_end = pos2(c.x + s * 0.44, c.y + s * 0.44);
+			painter.line_segment([handle_start, handle_end], stroke);
+		}
+		ToolbarIcon::Eye => {
+			let stroke = Stroke::new((s * 0.12).max(1.4), color);
+			let w = s * 0.48;
+			let h = s * 0.30;
+			let pts_top = [
+				pos2(c.x - w, c.y),
+				pos2(c.x - w * 0.45, c.y - h),
+				pos2(c.x + w * 0.45, c.y - h),
+				pos2(c.x + w, c.y),
+			];
+			let pts_bot = [
+				pos2(c.x - w, c.y),
+				pos2(c.x - w * 0.45, c.y + h),
+				pos2(c.x + w * 0.45, c.y + h),
+				pos2(c.x + w, c.y),
+			];
+			for win in pts_top.windows(2) {
+				painter.line_segment([win[0], win[1]], stroke);
+			}
+			for win in pts_bot.windows(2) {
+				painter.line_segment([win[0], win[1]], stroke);
+			}
+			painter.circle_filled(c, (s * 0.15).max(2.0), color);
 		}
 	}
 }

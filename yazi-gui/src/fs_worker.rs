@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,11 +25,7 @@ pub struct FileEntry {
 
 impl FileEntry {
 	pub fn size_label(&self) -> String {
-		if self.is_dir {
-			"DIR".to_string()
-		} else {
-			format_size(self.size)
-		}
+		if self.is_dir { "DIR".to_string() } else { format_size(self.size) }
 	}
 
 	pub fn modified_label(&self) -> String {
@@ -92,14 +89,15 @@ pub fn format_size(bytes: u64) -> String {
 		val /= 1024.0;
 		idx += 1;
 	}
-	if val >= 10.0 {
-		format!("{val:.0} {}", UNITS[idx])
-	} else {
-		format!("{val:.1} {}", UNITS[idx])
-	}
+	if val >= 10.0 { format!("{val:.0} {}", UNITS[idx]) } else { format!("{val:.1} {}", UNITS[idx]) }
 }
 
-pub fn read_dir_entries(dir: &Path, show_hidden: bool, sort_by: SortBy, reverse: bool) -> Result<Vec<FileEntry>, String> {
+pub fn read_dir_entries(
+	dir: &Path,
+	show_hidden: bool,
+	sort_by: SortBy,
+	reverse: bool,
+) -> Result<Vec<FileEntry>, String> {
 	let rd = fs::read_dir(dir).map_err(|e| e.to_string())?;
 	let mut entries = Vec::new();
 	for item in rd.flatten() {
@@ -114,7 +112,7 @@ pub fn read_dir_entries(dir: &Path, show_hidden: bool, sort_by: SortBy, reverse:
 		let meta = fs::metadata(&path).ok().or(sym_meta);
 		let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
 		let size = meta.as_ref().map_or(0, |m| m.len());
-		let mode = meta.as_ref().map_or(0, |m| m.mode());
+		let mode = meta_mode(meta.as_ref());
 		let modified_secs = meta
 			.as_ref()
 			.and_then(|m| m.modified().ok())
@@ -143,8 +141,13 @@ pub fn sort_entries(entries: &mut [FileEntry], sort_by: SortBy, reverse: bool) {
 		}
 		let ord = match sort_by {
 			SortBy::Name => natsort(a.name.as_bytes(), b.name.as_bytes(), true),
-			SortBy::Size => a.size.cmp(&b.size).then_with(|| natsort(a.name.as_bytes(), b.name.as_bytes(), true)),
-			SortBy::Modified => a.modified_secs.cmp(&b.modified_secs).then_with(|| natsort(a.name.as_bytes(), b.name.as_bytes(), true)),
+			SortBy::Size => {
+				a.size.cmp(&b.size).then_with(|| natsort(a.name.as_bytes(), b.name.as_bytes(), true))
+			}
+			SortBy::Modified => a
+				.modified_secs
+				.cmp(&b.modified_secs)
+				.then_with(|| natsort(a.name.as_bytes(), b.name.as_bytes(), true)),
 		};
 		if reverse { ord.reverse() } else { ord }
 	});
@@ -194,6 +197,7 @@ pub fn open_with_system(path: &Path) {
 	let _ = Command::new("xdg-open").arg(path).spawn();
 }
 
+#[allow(dead_code)]
 pub fn open_in_terminal_yazi(dir: &Path) {
 	for term in ["ghostty", "alacritty", "kitty", "foot"] {
 		if Command::new(term).arg("-e").arg("yazi").arg(dir).spawn().is_ok() {
@@ -202,13 +206,128 @@ pub fn open_in_terminal_yazi(dir: &Path) {
 	}
 }
 
+#[cfg(unix)]
+fn meta_mode(meta: Option<&fs::Metadata>) -> u32 {
+	meta.map_or(0, |m| m.mode())
+}
+
+#[cfg(not(unix))]
+fn meta_mode(meta: Option<&fs::Metadata>) -> u32 {
+	meta.map_or(0o644, |m| if m.is_dir() { 0o755 } else { 0o644 })
+}
+
+pub fn trash_files_dir() -> PathBuf {
+	dirs::data_local_dir()
+		.unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"))
+		.join("Trash/files")
+}
+
+pub fn trash_info_dir() -> PathBuf {
+	dirs::data_local_dir()
+		.unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"))
+		.join("Trash/info")
+}
+
+fn percent_decode(s: &str) -> String {
+	let bytes = s.as_bytes();
+	let mut out = Vec::with_capacity(bytes.len());
+	let mut i = 0;
+	while i < bytes.len() {
+		if bytes[i] == b'%' && i + 2 < bytes.len() {
+			if let (Some(h), Some(l)) =
+				((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
+			{
+				out.push(((h << 4) | l) as u8);
+				i += 3;
+				continue;
+			}
+		}
+		out.push(bytes[i]);
+		i += 1;
+	}
+	String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn restore_from_trash(paths: &[PathBuf]) -> Result<(), String> {
+	let info_dir = trash_info_dir();
+	for path in paths {
+		let Some(name) = path.file_name() else {
+			continue;
+		};
+		let mut info_name = name.to_os_string();
+		info_name.push(".trashinfo");
+		let info_path = info_dir.join(info_name);
+		let raw = fs::read_to_string(&info_path)
+			.map_err(|_| format!("Missing restore metadata for {}", name.to_string_lossy()))?;
+		let orig_raw = raw
+			.lines()
+			.find_map(|l| l.strip_prefix("Path="))
+			.ok_or_else(|| format!("Invalid .trashinfo for {}", name.to_string_lossy()))?;
+		let orig_path = PathBuf::from(percent_decode(orig_raw.trim()));
+		if let Some(parent) = orig_path.parent() {
+			fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+		}
+		let dst = if orig_path.exists() {
+			if let Some(parent) = orig_path.parent() {
+				unique_copy_path(parent, orig_path.file_name().unwrap_or(name).to_string_lossy().as_ref())
+			} else {
+				orig_path
+			}
+		} else {
+			orig_path
+		};
+		if fs::rename(path, &dst).is_err() {
+			copy_recursive(path, &dst)?;
+			if path.is_dir() {
+				fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+			} else {
+				fs::remove_file(path).map_err(|e| e.to_string())?;
+			}
+		}
+		let _ = fs::remove_file(&info_path);
+	}
+	Ok(())
+}
+
+pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
+	let info_dir = trash_info_dir();
+	for path in paths {
+		if path.is_dir() {
+			fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
+		} else if path.exists() {
+			fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+		}
+		if let Some(name) = path.file_name() {
+			let mut info_name = name.to_os_string();
+			info_name.push(".trashinfo");
+			let _ = fs::remove_file(info_dir.join(info_name));
+		}
+	}
+	Ok(())
+}
+
+pub fn empty_trash() -> Result<(), String> {
+	for dir in [trash_files_dir(), trash_info_dir()] {
+		if !dir.exists() {
+			continue;
+		}
+		let rd = fs::read_dir(&dir).map_err(|e| e.to_string())?;
+		for entry in rd.flatten() {
+			let p = entry.path();
+			let is_real_dir = fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
+			if is_real_dir {
+				fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
+			} else {
+				fs::remove_file(&p).map_err(|e| e.to_string())?;
+			}
+		}
+	}
+	Ok(())
+}
+
 pub fn trash_or_delete(paths: &[PathBuf]) -> Result<(), String> {
 	for path in paths {
-		let trashed = Command::new("gio")
-			.args(["trash"])
-			.arg(path)
-			.status()
-			.is_ok_and(|s| s.success());
+		let trashed = Command::new("gio").args(["trash"]).arg(path).status().is_ok_and(|s| s.success());
 		if trashed {
 			continue;
 		}
@@ -227,16 +346,30 @@ pub fn copy_or_move_items(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> Re
 			continue;
 		};
 		let mut dst = dest_dir.join(name);
-		if dst == *src && !cut {
+		if dst == *src {
+			if cut {
+				continue;
+			}
 			dst = unique_copy_path(dest_dir, name.to_string_lossy().as_ref());
 		}
 		if cut {
-			if fs::rename(src, &dst).is_err() {
-				copy_recursive(src, &dst)?;
-				if src.is_dir() {
-					fs::remove_dir_all(src).map_err(|e| e.to_string())?;
+			if src.is_dir() && dst.starts_with(src) {
+				return Err("Cannot move a folder into itself".to_string());
+			}
+			if dst.exists() {
+				return Err(format!("Destination already exists: {}", dst.display()));
+			}
+			if let Err(err) = fs::rename(src, &dst) {
+				// Only fall back to copy+delete on cross-device move (EXDEV = 18 on Linux).
+				if err.raw_os_error() == Some(18) {
+					copy_recursive(src, &dst)?;
+					if src.is_dir() {
+						fs::remove_dir_all(src).map_err(|e| e.to_string())?;
+					} else {
+						fs::remove_file(src).map_err(|e| e.to_string())?;
+					}
 				} else {
-					fs::remove_file(src).map_err(|e| e.to_string())?;
+					return Err(format!("Move failed: {err}"));
 				}
 			}
 		} else {
@@ -321,4 +454,104 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 		fs::copy(src, dst).map_err(|e| e.to_string())?;
 		Ok(())
 	}
+}
+
+pub fn is_archive_path(path: &Path) -> bool {
+	let lower = path.to_string_lossy().to_ascii_lowercase();
+	[
+		".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.zst", ".tar.bz2", ".tbz2", ".7z",
+		".rar",
+	]
+	.iter()
+	.any(|ext| lower.ends_with(ext))
+}
+
+pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<(), String> {
+	let lower = archive.to_string_lossy().to_ascii_lowercase();
+	let status = if lower.ends_with(".zip") {
+		Command::new("unzip").args(["-o"]).arg(archive).arg("-d").arg(dest_dir).status()
+	} else if lower.ends_with(".tar")
+		|| lower.ends_with(".tar.gz")
+		|| lower.ends_with(".tgz")
+		|| lower.ends_with(".tar.xz")
+		|| lower.ends_with(".txz")
+		|| lower.ends_with(".tar.zst")
+		|| lower.ends_with(".tar.bz2")
+		|| lower.ends_with(".tbz2")
+	{
+		Command::new("tar").arg("-xf").arg(archive).arg("-C").arg(dest_dir).status()
+	} else if let Ok(st) =
+		Command::new("7z").arg("x").arg(archive).arg(format!("-o{}", dest_dir.display())).status()
+	{
+		Ok(st)
+	} else {
+		Command::new("file-roller").arg("--extract-here").arg(archive).status()
+	};
+
+	match status {
+		Ok(s) if s.success() => Ok(()),
+		Ok(s) => Err(format!("Extract exited with status {s}")),
+		Err(e) => Err(format!("Failed to run extractor: {e}")),
+	}
+}
+
+pub fn compress_items(
+	sources: &[PathBuf],
+	dest_dir: &Path,
+	archive_name: &str,
+) -> Result<(), String> {
+	if sources.is_empty() {
+		return Err("No items selected".to_string());
+	}
+	let out_path = dest_dir.join(archive_name);
+	let lower = archive_name.to_ascii_lowercase();
+	let names: Vec<String> = sources
+		.iter()
+		.filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+		.collect();
+
+	if lower.ends_with(".zip") {
+		let zip_res =
+			Command::new("zip").arg("-r").arg(&out_path).args(&names).current_dir(dest_dir).status();
+		match zip_res {
+			Ok(s) if s.success() => return Ok(()),
+			_ => {
+				let fr = Command::new("file-roller")
+					.arg(format!("--add-to={}", out_path.display()))
+					.args(sources)
+					.status();
+				return match fr {
+					Ok(s) if s.success() => Ok(()),
+					Ok(s) => Err(format!("Compress exited with status {s}")),
+					Err(e) => Err(format!("Install `zip` or use `.tar.gz`: {e}")),
+				};
+			}
+		}
+	}
+
+	let flag = if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+		"-cJf"
+	} else if lower.ends_with(".tar.zst") {
+		"--zstd -cf"
+	} else if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
+		"-cjf"
+	} else if lower.ends_with(".tar") {
+		"-cf"
+	} else {
+		"-czf"
+	};
+
+	let mut cmd = Command::new("tar");
+	if flag == "--zstd -cf" {
+		cmd.args(["--zstd", "-cf"]);
+	} else {
+		cmd.arg(flag);
+	}
+	let st = cmd
+		.arg(&out_path)
+		.args(&names)
+		.current_dir(dest_dir)
+		.status()
+		.map_err(|e| format!("Failed to run tar: {e}"))?;
+	if st.success() { Ok(()) } else { Err(format!("tar exited with status {st}")) }
 }
