@@ -1,0 +1,76 @@
+name: Toren Linux build
+
+# Publishes the one binary Toren Linux installs, so an install or an update
+# downloads a few megabytes instead of this whole repository.
+#
+# Assets of the rolling "toren-linux" release:
+#   toren-yazi-x86_64.latest       "<commit> <sha256 of the .gz>", uploaded last
+#   toren-yazi-<commit>-x86_64.gz  the binary for that commit
+# packaging/xbps/build-yazi.sh in Toren-Linux reads them.
+
+on:
+  push:
+    branches: [main]
+  # Commits pushed by the sync workflow do not start a push run themselves.
+  workflow_run:
+    workflows: ["Sync Upstream Yazi"]
+    types: [completed]
+  workflow_dispatch:
+
+concurrency:
+  group: toren-linux-build
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04 # an older glibc than any Toren install has
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: toren-linux
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Skip a commit that is already published
+        id: check
+        run: |
+          commit=$(git rev-parse HEAD)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          published=$(gh release download "$TAG" -p toren-yazi-x86_64.latest -O - 2>/dev/null | cut -d' ' -f1 || true)
+          if [ "$published" = "$commit" ]; then echo "done=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Setup Rust toolchain
+        if: steps.check.outputs.done != 'true'
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Test and build
+        if: steps.check.outputs.done != 'true'
+        run: |
+          cargo test --locked -p yazi-gui
+          cargo build --release --locked -p yazi-gui
+          ./target/release/toren-yazi --help
+
+      - name: Publish
+        if: steps.check.outputs.done != 'true'
+        env:
+          COMMIT: ${{ steps.check.outputs.commit }}
+        run: |
+          asset=toren-yazi-$COMMIT-x86_64.gz
+          gzip -9nc target/release/toren-yazi > "$asset"
+          echo "$COMMIT $(sha256sum "$asset" | cut -d' ' -f1)" > toren-yazi-x86_64.latest
+          gh release view "$TAG" >/dev/null 2>&1 ||
+            gh release create "$TAG" --prerelease --target "$COMMIT" --title "Toren Linux build" \
+              --notes "The toren-yazi binary Toren Linux downloads. Rebuilt after every change to main."
+          gh release upload "$TAG" "$asset" --clobber
+          gh release upload "$TAG" toren-yazi-x86_64.latest --clobber
+          # Keep the three newest binaries: an update may be fetching the previous one.
+          gh release view "$TAG" --json assets \
+            --jq '[.assets[] | select(.name | endswith("-x86_64.gz"))] | sort_by(.createdAt) | reverse | .[3:][].name' |
+            while read -r old; do gh release delete-asset "$TAG" "$old" --yes; done
