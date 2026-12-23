@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::fs;
+use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -289,45 +290,108 @@ pub fn restore_from_trash(paths: &[PathBuf]) -> Result<(), String> {
 	Ok(())
 }
 
-pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
-	let info_dir = trash_info_dir();
-	for path in paths {
-		// The entry itself, not what a link points to
-		if let Ok(meta) = fs::symlink_metadata(path) {
-			let removed = if meta.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
-			removed.map_err(|e| format!("{}: {e}", path.display()))?;
+/// Delete one entry: a link itself, never what it points to.
+fn remove_entry(path: &Path) -> io::Result<()> {
+	match fs::symlink_metadata(path) {
+		Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+		Ok(_) => fs::remove_file(path),
+		Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+		Err(e) => Err(e),
+	}
+}
+
+/// Delete an entry of the trash, read-only folders included. Nothing can be
+/// removed from such a folder, not even by its owner, and tools do make them:
+/// Go's module cache is read-only throughout.
+fn remove_trashed(path: &Path) -> io::Result<()> {
+	match remove_entry(path) {
+		Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+			make_dirs_writable(path);
+			remove_entry(path)
 		}
+		res => res,
+	}
+}
+
+/// Give the owner access to a folder and all folders in it, not through links.
+/// What cannot be changed is left for the delete to report.
+#[cfg(unix)]
+fn make_dirs_writable(path: &Path) {
+	use std::os::unix::fs::PermissionsExt;
+
+	let Ok(meta) = fs::symlink_metadata(path) else { return };
+	if !meta.is_dir() {
+		return;
+	}
+	let mode = meta.permissions().mode();
+	if mode & 0o700 != 0o700 {
+		let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
+	}
+	for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+		make_dirs_writable(&entry.path());
+	}
+}
+
+#[cfg(not(unix))]
+fn make_dirs_writable(_: &Path) {}
+
+/// Deletes all it can, then reports the first failure and how many there were.
+pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
+	delete_from(paths, &trash_files_dir(), &trash_info_dir())
+}
+
+fn delete_from(paths: &[PathBuf], files_dir: &Path, info_dir: &Path) -> Result<(), String> {
+	let mut errors = Vec::new();
+	for path in paths {
 		// Only an item in the trash has a record there; a file elsewhere may share
 		// its name with a trashed one.
-		if path.parent() != Some(trash_files_dir().as_path()) {
+		let trashed = path.parent() == Some(files_dir);
+		let removed = if trashed { remove_trashed(path) } else { remove_entry(path) };
+		if let Err(e) = removed {
+			errors.push(format!("{}: {e}", path.display()));
 			continue;
 		}
-		if let Some(name) = path.file_name() {
+		if let (true, Some(name)) = (trashed, path.file_name()) {
 			let mut info_name = name.to_os_string();
 			info_name.push(".trashinfo");
 			let _ = fs::remove_file(info_dir.join(info_name));
 		}
 	}
-	Ok(())
+	first_error(errors)
+}
+
+fn first_error(errors: Vec<String>) -> Result<(), String> {
+	match errors.as_slice() {
+		[] => Ok(()),
+		[only] => Err(format!("Not deleted: {only}")),
+		[first, rest @ ..] => Err(format!("Not deleted: {first} (and {} more)", rest.len())),
+	}
 }
 
 pub fn empty_trash() -> Result<(), String> {
-	for dir in [trash_files_dir(), trash_info_dir()] {
-		if !dir.exists() {
-			continue;
+	empty_trash_in(&trash_files_dir(), &trash_info_dir())
+}
+
+fn empty_trash_in(files_dir: &Path, info_dir: &Path) -> Result<(), String> {
+	let list = |dir: &Path| -> Result<Vec<PathBuf>, String> {
+		match fs::read_dir(dir) {
+			Ok(rd) => Ok(rd.flatten().map(|e| e.path()).collect()),
+			Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+			Err(e) => Err(e.to_string()),
 		}
-		let rd = fs::read_dir(&dir).map_err(|e| e.to_string())?;
-		for entry in rd.flatten() {
-			let p = entry.path();
-			let is_real_dir = fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
-			if is_real_dir {
-				fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
-			} else {
-				fs::remove_file(&p).map_err(|e| e.to_string())?;
-			}
+	};
+	let deleted = delete_from(&list(files_dir)?, files_dir, info_dir);
+	// Records whose item is gone
+	for info in list(info_dir)? {
+		let orphan = info.extension().is_some_and(|e| e == "trashinfo")
+			&& info
+				.file_stem()
+				.is_some_and(|name| fs::symlink_metadata(files_dir.join(name)).is_err());
+		if orphan {
+			let _ = fs::remove_file(&info);
 		}
 	}
-	Ok(())
+	deleted
 }
 
 /// Items that could not go to the trash. They are still where they were.
@@ -596,6 +660,46 @@ mod tests {
 		assert!(is_archive_path(Path::new("photos.ZIP")));
 		assert!(is_archive_path(Path::new("data.tar.zst")));
 		assert!(!is_archive_path(Path::new("notes.txt")));
+	}
+
+	#[test]
+	fn read_only_folders_leave_the_trash() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let base = std::env::temp_dir().join(format!("toren_yazi_readonly_{}", std::process::id()));
+		let (files, info) = (base.join("files"), base.join("info"));
+		let outside = base.join("outside");
+		let lock = |p: &Path| fs::set_permissions(p, fs::Permissions::from_mode(0o555)).unwrap();
+		// Like a Go module cache: read-only folders inside read-only folders
+		let fill = || {
+			let deep = files.join("go/pkg/mod");
+			fs::create_dir_all(&deep).unwrap();
+			fs::create_dir_all(&info).unwrap();
+			fs::create_dir_all(&outside).unwrap();
+			fs::write(deep.join("a.go"), "x").unwrap();
+			fs::write(files.join("z.txt"), "x").unwrap();
+			fs::write(info.join("go.trashinfo"), "x").unwrap();
+			fs::write(info.join("z.txt.trashinfo"), "x").unwrap();
+			fs::write(info.join("gone.trashinfo"), "x").unwrap();
+			std::os::unix::fs::symlink(&outside, deep.join("link")).unwrap();
+			lock(&outside);
+			lock(&deep);
+			lock(&files.join("go/pkg"));
+		};
+
+		fill();
+		delete_from(&[files.join("go")], &files, &info).unwrap();
+		assert!(!files.join("go").exists() && !info.join("go.trashinfo").exists());
+		assert!(files.join("z.txt").exists() && info.join("z.txt.trashinfo").exists());
+
+		fill();
+		empty_trash_in(&files, &info).unwrap();
+		assert_eq!(fs::read_dir(&files).unwrap().count(), 0);
+		assert_eq!(fs::read_dir(&info).unwrap().count(), 0);
+		// The link went; the folder it pointed to was not touched
+		assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o555);
+
+		fs::remove_dir_all(&base).unwrap();
 	}
 
 	#[test]

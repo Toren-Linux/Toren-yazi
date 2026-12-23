@@ -1738,14 +1738,12 @@ impl TorenYaziApp {
 							if ui.button(RichText::new("Empty Trash").color(self.palette.danger)).clicked()
 								|| submit
 							{
-								match empty_trash() {
-									Ok(()) => {
-										self.tab_mut().selected.clear();
-										self.status_msg = Some("Trash emptied".to_string());
-										self.reload_active();
-									}
-									Err(e) => self.status_msg = Some(e),
-								}
+								self.status_msg = Some(match empty_trash() {
+									Ok(()) => "Trash emptied".to_string(),
+									Err(e) => e,
+								});
+								self.tab_mut().selected.clear();
+								self.reload_active();
 								close = true;
 							}
 							if ui.button("Cancel").clicked() {
