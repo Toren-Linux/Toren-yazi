@@ -1,31 +1,80 @@
 name: Sync Upstream Yazi
 
+# Merges new sxyazi/yazi commits into main, but only once the merged tree has
+# built and passed the tests. If anything fails, main is left as it was, the
+# run shows as failed, and the next day's run tries again.
+
 on:
   schedule:
     - cron: "0 4 * * *"
   workflow_dispatch:
 
+concurrency:
+  group: sync-upstream
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  sync:
+  # Runs upstream's code, so it only ever gets a read-only token.
+  test:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      merged: ${{ steps.merge.outputs.merged }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
+          ref: main
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
 
       - name: Merge upstream sxyazi/yazi
+        id: merge
+        run: ./scripts/merge-upstream.sh "$RUNNER_TEMP/merge.bundle"
+
+      # Saved before any upstream code runs, so what is pushed is what was merged.
+      - name: Save the merge
+        if: steps.merge.outputs.merged == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: merge
+          path: ${{ runner.temp }}/merge.bundle
+          retention-days: 7
+
+      - name: Test the file manager
+        if: steps.merge.outputs.merged == 'true'
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/sxyazi/yazi.git || true
-          git fetch upstream main --depth=50
-          if git merge-base --is-ancestor upstream/main HEAD; then
-            echo "Already up to date with upstream/main."
-            exit 0
-          fi
-          git merge --no-edit -X ours upstream/main
-          git push origin HEAD:main
+          cargo test --locked -p yazi-gui
+          cargo build --release --locked -p yazi-gui
+          ./target/release/toren-yazi --help
+
+      - name: Test the rest of the workspace
+        if: steps.merge.outputs.merged == 'true'
+        run: cargo test --locked --workspace
+
+  push:
+    needs: test
+    if: needs.test.outputs.merged == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: merge
+          path: ${{ runner.temp }}
+
+      # Never forced: if main moved while the tests ran, the push is refused.
+      - name: Push the tested merge
+        run: |
+          git fetch "$RUNNER_TEMP/merge.bundle" refs/heads/upstream-merge
+          git push origin FETCH_HEAD:refs/heads/main
