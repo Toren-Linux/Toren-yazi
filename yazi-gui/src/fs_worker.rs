@@ -292,10 +292,15 @@ pub fn restore_from_trash(paths: &[PathBuf]) -> Result<(), String> {
 pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
 	let info_dir = trash_info_dir();
 	for path in paths {
-		if path.is_dir() {
-			fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
-		} else if path.exists() {
-			fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+		// The entry itself, not what a link points to
+		if let Ok(meta) = fs::symlink_metadata(path) {
+			let removed = if meta.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+			removed.map_err(|e| format!("{}: {e}", path.display()))?;
+		}
+		// Only an item in the trash has a record there; a file elsewhere may share
+		// its name with a trashed one.
+		if path.parent() != Some(trash_files_dir().as_path()) {
+			continue;
 		}
 		if let Some(name) = path.file_name() {
 			let mut info_name = name.to_os_string();
@@ -325,19 +330,38 @@ pub fn empty_trash() -> Result<(), String> {
 	Ok(())
 }
 
-pub fn trash_or_delete(paths: &[PathBuf]) -> Result<(), String> {
+/// Items that could not go to the trash. They are still where they were.
+#[derive(Clone, Debug)]
+pub struct TrashError {
+	pub kept:   Vec<PathBuf>,
+	pub reason: String,
+}
+
+/// Move items to the trash. Never deletes: an item the trash refuses, such as
+/// one on a file system without trash support, is kept and reported.
+pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), TrashError> {
+	move_to_trash_with("gio", paths)
+}
+
+fn move_to_trash_with(program: &str, paths: &[PathBuf]) -> Result<(), TrashError> {
+	let mut kept = Vec::new();
+	let mut reason = String::new();
 	for path in paths {
-		let trashed = Command::new("gio").args(["trash"]).arg(path).status().is_ok_and(|s| s.success());
-		if trashed {
-			continue;
+		let failure = match Command::new(program).arg("trash").arg(path).output() {
+			Ok(out) if out.status.success() => continue,
+			Ok(out) => {
+				let text = String::from_utf8_lossy(&out.stderr);
+				// "gio: file:///path: Why it failed"
+				text.trim().rsplit(": ").next().unwrap_or_default().to_string()
+			}
+			Err(e) => format!("{program}: {e}"),
+		};
+		if reason.is_empty() {
+			reason = failure;
 		}
-		if path.is_dir() {
-			fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
-		} else {
-			fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
-		}
+		kept.push(path.clone());
 	}
-	Ok(())
+	if kept.is_empty() { Ok(()) } else { Err(TrashError { kept, reason }) }
 }
 
 pub fn copy_or_move_items(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> Result<(), String> {
@@ -572,6 +596,46 @@ mod tests {
 		assert!(is_archive_path(Path::new("photos.ZIP")));
 		assert!(is_archive_path(Path::new("data.tar.zst")));
 		assert!(!is_archive_path(Path::new("notes.txt")));
+	}
+
+	#[test]
+	fn failed_trash_keeps_the_files() {
+		let base = std::env::temp_dir().join(format!("toren_yazi_trash_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&base);
+		let dir = base.join("dir");
+		fs::create_dir_all(&dir).unwrap();
+		let file = base.join("file.txt");
+		fs::write(&file, "keep me").unwrap();
+
+		for program in ["false", "toren-no-such-program"] {
+			let err = move_to_trash_with(program, &[file.clone(), dir.clone()]).unwrap_err();
+			assert_eq!(err.kept, [file.clone(), dir.clone()]);
+			assert_eq!(fs::read_to_string(&file).unwrap(), "keep me");
+			assert!(dir.is_dir());
+		}
+		assert!(move_to_trash_with("true", &[file]).is_ok());
+
+		fs::remove_dir_all(&base).unwrap();
+	}
+
+	#[test]
+	fn permanent_delete_removes_a_link_not_its_target() {
+		let base = std::env::temp_dir().join(format!("toren_yazi_delete_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&base);
+		let target = base.join("target");
+		fs::create_dir_all(&target).unwrap();
+		fs::write(target.join("file.txt"), "keep me").unwrap();
+		let link = base.join("link");
+		let dangling = base.join("dangling");
+		std::os::unix::fs::symlink(&target, &link).unwrap();
+		std::os::unix::fs::symlink(base.join("missing"), &dangling).unwrap();
+
+		delete_permanently(&[link.clone(), dangling.clone()]).unwrap();
+		assert!(fs::symlink_metadata(&link).is_err());
+		assert!(fs::symlink_metadata(&dangling).is_err());
+		assert!(target.join("file.txt").exists());
+
+		fs::remove_dir_all(&base).unwrap();
 	}
 
 	#[test]

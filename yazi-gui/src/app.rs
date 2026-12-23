@@ -11,8 +11,8 @@ use tokio::runtime::Runtime;
 
 use crate::fs_worker::{
 	DirLoadResult, FileEntry, SortBy, compress_items, copy_or_move_items, delete_permanently,
-	empty_trash, extract_archive, is_archive_path, open_with_system, restore_from_trash,
-	spawn_dir_load, trash_files_dir, trash_or_delete,
+	empty_trash, extract_archive, is_archive_path, move_to_trash, open_with_system,
+	restore_from_trash, spawn_dir_load, trash_files_dir,
 };
 use crate::icons::{
 	IconKind, ToolbarIcon, entry_icon, paint_icon, paint_toolbar_icon, sidebar_icon,
@@ -101,6 +101,8 @@ enum ModalKind {
 	NewEntry { name: String, is_dir: bool },
 	Rename { target: PathBuf, name: String },
 	ConfirmDelete { targets: Vec<PathBuf> },
+	/// The trash refused these; deleting them for good needs its own yes.
+	TrashFailed { targets: Vec<PathBuf>, reason: String },
 	ConfirmEmptyTrash,
 	Compress { targets: Vec<PathBuf>, name: String, format: CompressFormat },
 	Properties { entry: FileEntry, total_size: u64 },
@@ -199,6 +201,28 @@ impl TorenYaziApp {
 
 	fn is_in_trash(&self) -> bool {
 		self.tab().cwd == trash_files_dir()
+	}
+
+	fn delete_items(&mut self, targets: &[PathBuf]) {
+		if let Err(e) = delete_permanently(targets) {
+			self.status_msg = Some(e);
+		}
+		self.tab_mut().selected.clear();
+		self.reload_active();
+	}
+
+	/// Move items to the trash; ask what to do with any the trash refused.
+	fn trash_items(&mut self, targets: &[PathBuf]) -> bool {
+		let res = move_to_trash(targets);
+		self.tab_mut().selected.clear();
+		self.reload_active();
+		match res {
+			Ok(()) => true,
+			Err(e) => {
+				self.modal = Some(ModalKind::TrashFailed { targets: e.kept, reason: e.reason });
+				false
+			}
+		}
 	}
 
 	fn reload_active(&mut self) {
@@ -458,13 +482,7 @@ impl TorenYaziApp {
 				let targets = self.target_paths();
 				if !targets.is_empty() {
 					if self.dont_ask_trash && !self.is_in_trash() {
-						match trash_or_delete(&targets) {
-							Ok(()) => {
-								self.tab_mut().selected.clear();
-								self.reload_active();
-							}
-							Err(e) => self.status_msg = Some(e),
-						}
+						self.trash_items(&targets);
 					} else {
 						self.modal = Some(ModalKind::ConfirmDelete { targets });
 					}
@@ -1063,12 +1081,8 @@ impl TorenYaziApp {
 
 			if ctx.input(|i| i.pointer.any_released()) {
 				if hovering_trash {
-					match trash_or_delete(&[drag_entry.path.clone()]) {
-						Ok(()) => {
-							self.status_msg = Some(format!("Moved \"{}\" to Trash", drag_entry.name));
-							self.reload_active();
-						}
-						Err(e) => self.status_msg = Some(e),
+					if self.trash_items(std::slice::from_ref(&drag_entry.path)) {
+						self.status_msg = Some(format!("Moved \"{}\" to Trash", drag_entry.name));
 					}
 					self.dragging_entry = None;
 				} else if let Some((_, target_dir)) = hovered_bm {
@@ -1288,13 +1302,7 @@ impl TorenYaziApp {
 			if ui.button(RichText::new("Move to Trash").color(self.palette.danger)).clicked() {
 				let targets = vec![entry.path.clone()];
 				if self.dont_ask_trash {
-					match trash_or_delete(&targets) {
-						Ok(()) => {
-							self.tab_mut().selected.clear();
-							self.reload_active();
-						}
-						Err(e) => self.status_msg = Some(e),
-					}
+					self.trash_items(&targets);
 				} else {
 					self.modal = Some(ModalKind::ConfirmDelete { targets });
 				}
@@ -1612,6 +1620,7 @@ impl TorenYaziApp {
 					"Move to Trash"
 				}
 			}
+			ModalKind::TrashFailed { .. } => "Not Moved to Trash",
 			ModalKind::ConfirmEmptyTrash => "Empty Trash",
 			ModalKind::Compress { .. } => "Compress",
 			ModalKind::Properties { .. } => "Properties",
@@ -1673,7 +1682,7 @@ impl TorenYaziApp {
 						} else {
 							format!("Move {} item(s) to trash?", targets.len())
 						};
-						let btn_label = if in_trash { "Delete Permanently" } else { "Trash / Delete" };
+						let btn_label = if in_trash { "Delete Permanently" } else { "Move to Trash" };
 						ui.label(msg);
 						if !in_trash {
 							ui.add_space(6.0);
@@ -1687,18 +1696,36 @@ impl TorenYaziApp {
 								if !in_trash {
 									save_dont_ask_trash(self.dont_ask_trash);
 								}
-								let res =
-									if in_trash { delete_permanently(targets) } else { trash_or_delete(targets) };
-								match res {
-									Ok(()) => {
-										self.tab_mut().selected.clear();
-										self.reload_active();
-									}
-									Err(e) => self.status_msg = Some(e),
+								if in_trash {
+									self.delete_items(targets);
+								} else {
+									self.trash_items(targets);
 								}
 								close = true;
 							}
 							if ui.button("Cancel").clicked() {
+								close = true;
+							}
+						});
+					}
+					ModalKind::TrashFailed { targets, reason } => {
+						ui.label(format!(
+							"{} item(s) could not be moved to Trash and are still here.",
+							targets.len()
+						));
+						if !reason.is_empty() {
+							ui.label(RichText::new(reason.as_str()).weak());
+						}
+						ui.add_space(8.0);
+						ui.horizontal(|ui| {
+							if ui.button("Keep").clicked() {
+								close = true;
+							}
+							if ui
+								.button(RichText::new("Delete Permanently").color(self.palette.danger))
+								.clicked()
+							{
+								self.delete_items(targets);
 								close = true;
 							}
 						});
@@ -1814,7 +1841,12 @@ impl TorenYaziApp {
 		if ctx.input(|i| i.key_pressed(Key::Escape)) {
 			close = true;
 		}
-		self.modal = if close { None } else { Some(modal) };
+		// Confirming a move to the trash can put up TrashFailed; leave that one open.
+		let replaced = matches!(self.modal, Some(ModalKind::TrashFailed { .. }))
+			&& !matches!(modal, ModalKind::TrashFailed { .. });
+		if !replaced {
+			self.modal = if close { None } else { Some(modal) };
+		}
 	}
 }
 
