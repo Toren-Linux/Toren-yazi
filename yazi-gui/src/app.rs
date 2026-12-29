@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
 	self, Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Modifiers, Rect,
@@ -114,6 +115,9 @@ struct Clipboard {
 	paths: Vec<PathBuf>,
 }
 
+/// The shortest time between two frames, as there is no vsync to wait for.
+const FRAME: Duration = Duration::from_millis(6);
+
 pub struct TorenYaziApp {
 	rt: Runtime,
 	palette: TorenPalette,
@@ -145,6 +149,7 @@ pub struct TorenYaziApp {
 	last_preview_path: Option<PathBuf>,
 	preview_kind: PreviewKind,
 	preview_texture: Option<TextureHandle>,
+	last_frame: Instant,
 	/// The view and entry the list last scrolled to.
 	scrolled_to: Option<(ViewMode, PathBuf)>,
 }
@@ -188,6 +193,7 @@ impl TorenYaziApp {
 			last_preview_path: None,
 			preview_kind: PreviewKind::Empty,
 			preview_texture: None,
+			last_frame: Instant::now(),
 			scrolled_to: None,
 		};
 		app.reload_active();
@@ -1866,6 +1872,8 @@ impl TorenYaziApp {
 
 impl eframe::App for TorenYaziApp {
 	fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+		std::thread::sleep(FRAME.saturating_sub(self.last_frame.elapsed()));
+		self.last_frame = Instant::now();
 		self.poll_workers(ctx);
 		self.handle_keys(ctx);
 		self.request_preview_if_needed();

@@ -31,6 +31,10 @@ fn main() -> eframe::Result<()> {
 			.with_app_id("org.toren.yazi")
 			.with_inner_size([1180.0, 740.0])
 			.with_min_inner_size([720.0, 460.0]),
+		// With vsync on, a hidden window waits inside a draw for a frame that the
+		// desktop sends only to visible ones. Until then it answers nothing, and the
+		// desktop reports it as not responding. `update` keeps the frame rate down.
+		vsync: false,
 		..Default::default()
 	};
 
