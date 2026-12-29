@@ -15,13 +15,7 @@ pub struct TorenPalette {
 	pub accent: Color32,
 	pub on_accent: Color32,
 	pub danger: Color32,
-	#[allow(dead_code)]
-	pub success: Color32,
 	pub warning: Color32,
-	#[allow(dead_code)]
-	pub purple: Color32,
-	#[allow(dead_code)]
-	pub teal: Color32,
 }
 
 impl Default for TorenPalette {
@@ -37,10 +31,7 @@ impl Default for TorenPalette {
 			accent: Color32::from_rgb(130, 180, 255),
 			on_accent: Color32::from_rgb(14, 16, 22),
 			danger: Color32::from_rgb(235, 77, 75),
-			success: Color32::from_rgb(72, 213, 151),
 			warning: Color32::from_rgb(246, 185, 59),
-			purple: Color32::from_rgb(179, 136, 255),
-			teal: Color32::from_rgb(78, 205, 196),
 		}
 	}
 }

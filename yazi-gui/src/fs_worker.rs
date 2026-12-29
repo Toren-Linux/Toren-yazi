@@ -1,7 +1,6 @@
 use std::cmp::Ordering;
 use std::fs;
 use std::io;
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,8 +16,6 @@ pub struct FileEntry {
 	pub path: PathBuf,
 	pub is_dir: bool,
 	pub is_symlink: bool,
-	#[allow(dead_code)]
-	pub is_hidden: bool,
 	pub size: u64,
 	pub modified_secs: i64,
 	pub mode: u32,
@@ -70,10 +67,6 @@ pub enum SortBy {
 #[derive(Clone, Debug)]
 pub struct DirLoadResult {
 	pub generation: u64,
-	#[allow(dead_code)]
-	pub dir: PathBuf,
-	#[allow(dead_code)]
-	pub parent_dir: Option<PathBuf>,
 	pub entries: Vec<FileEntry>,
 	pub parent_entries: Vec<FileEntry>,
 	pub error: Option<String>,
@@ -103,8 +96,7 @@ pub fn read_dir_entries(
 	let mut entries = Vec::new();
 	for item in rd.flatten() {
 		let name = item.file_name().to_string_lossy().into_owned();
-		let is_hidden = name.starts_with('.');
-		if !show_hidden && is_hidden {
+		if !show_hidden && name.starts_with('.') {
 			continue;
 		}
 		let path = item.path();
@@ -119,16 +111,7 @@ pub fn read_dir_entries(
 			.and_then(|m| m.modified().ok())
 			.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
 			.map_or(0, |d| d.as_secs() as i64);
-		entries.push(FileEntry {
-			name,
-			path,
-			is_dir,
-			is_symlink,
-			is_hidden,
-			size,
-			modified_secs,
-			mode,
-		});
+		entries.push(FileEntry { name, path, is_dir, is_symlink, size, modified_secs, mode });
 	}
 	sort_entries(&mut entries, sort_by, reverse);
 	Ok(entries)
@@ -164,27 +147,17 @@ pub fn spawn_dir_load(
 	reverse: bool,
 ) {
 	rt.spawn_blocking(move || {
-		let parent_dir = dir.parent().map(Path::to_path_buf);
-		let parent_entries = parent_dir
-			.as_deref()
+		let parent_entries = dir
+			.parent()
 			.and_then(|p| read_dir_entries(p, show_hidden, sort_by, reverse).ok())
 			.unwrap_or_default();
 		match read_dir_entries(&dir, show_hidden, sort_by, reverse) {
 			Ok(entries) => {
-				let _ = tx.send(DirLoadResult {
-					generation,
-					dir,
-					parent_dir,
-					entries,
-					parent_entries,
-					error: None,
-				});
+				let _ = tx.send(DirLoadResult { generation, entries, parent_entries, error: None });
 			}
 			Err(err) => {
 				let _ = tx.send(DirLoadResult {
 					generation,
-					dir,
-					parent_dir,
 					entries: Vec::new(),
 					parent_entries,
 					error: Some(err),
@@ -198,23 +171,8 @@ pub fn open_with_system(path: &Path) {
 	let _ = Command::new("xdg-open").arg(path).spawn();
 }
 
-#[allow(dead_code)]
-pub fn open_in_terminal_yazi(dir: &Path) {
-	for term in ["ghostty", "alacritty", "kitty", "foot"] {
-		if Command::new(term).arg("-e").arg("yazi").arg(dir).spawn().is_ok() {
-			return;
-		}
-	}
-}
-
-#[cfg(unix)]
 fn meta_mode(meta: Option<&fs::Metadata>) -> u32 {
 	meta.map_or(0, |m| m.mode())
-}
-
-#[cfg(not(unix))]
-fn meta_mode(meta: Option<&fs::Metadata>) -> u32 {
-	meta.map_or(0o644, |m| if m.is_dir() { 0o755 } else { 0o644 })
 }
 
 pub fn trash_files_dir() -> PathBuf {
@@ -315,7 +273,6 @@ fn remove_trashed(path: &Path) -> io::Result<()> {
 
 /// Give the owner access to a folder and all folders in it, not through links.
 /// What cannot be changed is left for the delete to report.
-#[cfg(unix)]
 fn make_dirs_writable(path: &Path) {
 	use std::os::unix::fs::PermissionsExt;
 
@@ -331,9 +288,6 @@ fn make_dirs_writable(path: &Path) {
 		make_dirs_writable(&entry.path());
 	}
 }
-
-#[cfg(not(unix))]
-fn make_dirs_writable(_: &Path) {}
 
 /// Deletes all it can, then reports the first failure and how many there were.
 pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
@@ -384,9 +338,7 @@ fn empty_trash_in(files_dir: &Path, info_dir: &Path) -> Result<(), String> {
 	// Records whose item is gone
 	for info in list(info_dir)? {
 		let orphan = info.extension().is_some_and(|e| e == "trashinfo")
-			&& info
-				.file_stem()
-				.is_some_and(|name| fs::symlink_metadata(files_dir.join(name)).is_err());
+			&& info.file_stem().is_some_and(|name| fs::symlink_metadata(files_dir.join(name)).is_err());
 		if orphan {
 			let _ = fs::remove_file(&info);
 		}
@@ -397,7 +349,7 @@ fn empty_trash_in(files_dir: &Path, info_dir: &Path) -> Result<(), String> {
 /// Items that could not go to the trash. They are still where they were.
 #[derive(Clone, Debug)]
 pub struct TrashError {
-	pub kept:   Vec<PathBuf>,
+	pub kept: Vec<PathBuf>,
 	pub reason: String,
 }
 
@@ -773,7 +725,7 @@ mod tests {
 		fs::create_dir_all(&dir_a).unwrap();
 		fs::create_dir_all(&dir_b).unwrap();
 
-		assert!(copy_or_move_items(&[dir_a.clone()], &dir_a, true).is_err());
+		assert!(copy_or_move_items(std::slice::from_ref(&dir_a), &dir_a, true).is_err());
 
 		let f = base.join("item.txt");
 		fs::write(&f, b"1").unwrap();

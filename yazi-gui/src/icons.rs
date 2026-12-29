@@ -1,4 +1,4 @@
-use eframe::egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, Vec2, pos2};
+use eframe::egui::{Color32, CornerRadius, Painter, Rect, Stroke, Vec2, pos2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconKind {
@@ -222,9 +222,6 @@ pub fn entry_icon(is_dir: bool, is_symlink: bool, mode: u32, path: &std::path::P
 		_ => IconKind::GenericFile,
 	}
 }
-
-#[allow(dead_code)]
-pub fn _unused_pos(_: Pos2) {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarIcon {

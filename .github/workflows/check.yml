@@ -2,57 +2,26 @@ name: Check
 
 on:
   push:
-    branches: [main]
   pull_request:
-    branches: [main]
-
-env:
-  SCCACHE_GHA_ENABLED: true
-  RUSTC_WRAPPER: sccache
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  clippy:
-    runs-on: ubuntu-latest
+  check:
+    runs-on: ubuntu-22.04 # as the published binary: an older glibc than Toren's
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup component add clippy
-
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Clippy
-        run: cargo clippy --all
-
-  rustfmt:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
-        run: |
-          rustup toolchain install nightly --profile minimal
-          rustup component add rustfmt --toolchain nightly
-
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Rustfmt
-        run: find . -name '*.rs' -not -path './target/*' -not -path './yazi-gui/*' -exec rustfmt +nightly --check {} +
-
-  stylua:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: JohnnyMorganz/stylua-action@v5
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          version: latest
-          args: --color always --check .
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked && ./target/release/toren-yazi --help

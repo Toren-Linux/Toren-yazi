@@ -6,15 +6,11 @@ name: Toren Linux build
 # Assets of the rolling "toren-linux" release:
 #   toren-yazi-x86_64.latest       "<commit> <sha256 of the .gz>", uploaded last
 #   toren-yazi-<commit>-x86_64.gz  the binary for that commit
-# packaging/xbps/build-yazi.sh in Toren-Linux reads them.
+# packaging/xbps/build-app.sh in Toren-Linux reads them.
 
 on:
   push:
     branches: [main]
-  # Commits pushed by the sync workflow do not start a push run themselves.
-  workflow_run:
-    workflows: ["Sync Upstream Yazi"]
-    types: [completed]
   workflow_dispatch:
 
 concurrency:

@@ -99,14 +99,32 @@ impl CompressFormat {
 
 #[derive(Clone, Debug)]
 enum ModalKind {
-	NewEntry { name: String, is_dir: bool },
-	Rename { target: PathBuf, name: String },
-	ConfirmDelete { targets: Vec<PathBuf> },
+	NewEntry {
+		name: String,
+		is_dir: bool,
+	},
+	Rename {
+		target: PathBuf,
+		name: String,
+	},
+	ConfirmDelete {
+		targets: Vec<PathBuf>,
+	},
 	/// The trash refused these; deleting them for good needs its own yes.
-	TrashFailed { targets: Vec<PathBuf>, reason: String },
+	TrashFailed {
+		targets: Vec<PathBuf>,
+		reason: String,
+	},
 	ConfirmEmptyTrash,
-	Compress { targets: Vec<PathBuf>, name: String, format: CompressFormat },
-	Properties { entry: FileEntry, total_size: u64 },
+	Compress {
+		targets: Vec<PathBuf>,
+		name: String,
+		format: CompressFormat,
+	},
+	Properties {
+		entry: FileEntry,
+		total_size: u64,
+	},
 }
 
 #[derive(Clone, Debug)]
@@ -1105,7 +1123,7 @@ impl TorenYaziApp {
 					}
 					self.dragging_entry = None;
 				} else if let Some((_, target_dir)) = hovered_bm {
-					match copy_or_move_items(&[drag_entry.path.clone()], &target_dir, true) {
+					match copy_or_move_items(std::slice::from_ref(&drag_entry.path), &target_dir, true) {
 						Ok(()) => {
 							let dest_name = target_dir
 								.file_name()
@@ -1210,7 +1228,7 @@ impl TorenYaziApp {
 							egui::StrokeKind::Inside,
 						);
 						if resp.ctx.input(|i| i.pointer.any_released()) {
-							match copy_or_move_items(&[drag_entry.path.clone()], &entry.path, true) {
+							match copy_or_move_items(std::slice::from_ref(&drag_entry.path), &entry.path, true) {
 								Ok(()) => {
 									self.status_msg =
 										Some(format!("Moved \"{}\" to \"{}\"", drag_entry.name, entry.name));
@@ -1743,9 +1761,7 @@ impl TorenYaziApp {
 							if ui.button("Keep").clicked() {
 								close = true;
 							}
-							if ui
-								.button(RichText::new("Delete Permanently").color(self.palette.danger))
-								.clicked()
+							if ui.button(RichText::new("Delete Permanently").color(self.palette.danger)).clicked()
 							{
 								self.delete_items(targets);
 								close = true;

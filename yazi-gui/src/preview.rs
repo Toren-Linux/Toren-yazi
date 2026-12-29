@@ -39,8 +39,6 @@ impl PreviewKind {
 #[derive(Clone, Debug)]
 pub struct PreviewResult {
 	pub generation: u64,
-	#[allow(dead_code)]
-	pub path: PathBuf,
 	pub kind: PreviewKind,
 }
 
@@ -53,7 +51,7 @@ pub fn spawn_preview(
 ) {
 	rt.spawn_blocking(move || {
 		let kind = build_preview(&path, show_hidden);
-		let _ = tx.send(PreviewResult { generation, path, kind });
+		let _ = tx.send(PreviewResult { generation, kind });
 	});
 }
 
