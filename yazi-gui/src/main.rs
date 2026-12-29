@@ -27,6 +27,13 @@ struct Args {
 	path: Option<PathBuf>,
 }
 
+/// A folder on a server that is gone does not answer; the window opens and says so.
+fn may_be_folder(path: PathBuf) -> bool {
+	let (tx, rx) = std::sync::mpsc::channel();
+	std::thread::spawn(move || tx.send(path.is_dir()));
+	rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(true)
+}
+
 fn main() -> eframe::Result<()> {
 	// This program again, as the keeper of what was copied (clipboard.rs)
 	let mut words = std::env::args().skip(1);
@@ -37,7 +44,7 @@ fn main() -> eframe::Result<()> {
 	let args = Args::parse();
 	let start_dir = args
 		.path
-		.filter(|p| p.is_dir())
+		.filter(|p| may_be_folder(p.clone()))
 		.or_else(|| std::env::current_dir().ok())
 		.or_else(dirs::home_dir)
 		.unwrap_or_else(|| PathBuf::from("/"));

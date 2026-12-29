@@ -18,7 +18,8 @@ pub struct Program {
 
 /// What kind of file it is, such as image/png.
 pub fn kind_of(path: &Path) -> String {
-	let out = Command::new("xdg-mime").args(["query", "filetype"]).arg(path).output();
+	let out =
+		Command::new("timeout").args(["10", "xdg-mime", "query", "filetype"]).arg(path).output();
 	let kind = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
 	kind.split(';').next().unwrap_or("").to_string()
 }

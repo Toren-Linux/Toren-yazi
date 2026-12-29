@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Key, Modifiers, TextureHandle};
@@ -14,7 +14,8 @@ use crate::away::Away;
 use crate::clipboard;
 use crate::drives::{self, Drive};
 use crate::fs_worker::{
-	DirLoadResult, FileEntry, open_with_system, spawn_dir_load, spawn_search, trash_files_dir,
+	DirLimiter, DirLoadResult, DirReader, FileEntry, acquire_worker, create, open_with_system,
+	read_dir_entries, rename, spawn_dir_load, spawn_search, trash_files_dir,
 };
 use crate::jobs::{Clash, Job, Step, Work, clashes};
 use crate::open_with::{self, Program};
@@ -47,6 +48,30 @@ pub struct TabState {
 	pub load_error: Option<String>,
 	pub loaded: bool,
 	pub pending_select: Option<PathBuf>,
+	pub load_started: Option<Instant>,
+	pending_nav: Option<PendingNav>,
+}
+
+/// Snapshot of where the person was before `navigate_to`, so a failed open puts
+/// everything back without polluting history.
+#[derive(Clone, Debug)]
+struct PendingNav {
+	generation: u64,
+	cwd: PathBuf,
+	history: Vec<PathBuf>,
+	history_idx: usize,
+	entries: Arc<Vec<FileEntry>>,
+	parent_entries: Arc<Vec<FileEntry>>,
+	cursor: usize,
+	anchor: usize,
+	selected: HashSet<PathBuf>,
+	filter: String,
+	deep: bool,
+	load_error: Option<String>,
+	loaded: bool,
+	pending_select: Option<PathBuf>,
+	load_started: Option<Instant>,
+	folder_changed: Option<SystemTime>,
 }
 
 impl TabState {
@@ -65,6 +90,8 @@ impl TabState {
 			load_error: None,
 			loaded: false,
 			pending_select: None,
+			load_started: None,
+			pending_nav: None,
 		}
 	}
 
@@ -78,7 +105,9 @@ impl TabState {
 		self.deep = false;
 		self.selected.clear();
 		self.entries = Arc::default();
+		self.load_error = None;
 		self.loaded = false;
+		self.load_started = Some(Instant::now());
 	}
 
 	pub fn filtered_indices(&self) -> Vec<usize> {
@@ -135,6 +164,7 @@ pub enum ModalKind {
 	Rename {
 		target: PathBuf,
 		name: String,
+		is_dir: bool,
 	},
 	ConfirmDelete {
 		targets: Vec<PathBuf>,
@@ -187,6 +217,39 @@ pub enum Event {
 	Drives(Vec<Drive>),
 	Open(PathBuf),
 	Say(String),
+	Bookmarks(Vec<PathBuf>),
+	FolderChanged {
+		generation: u64,
+		cwd: PathBuf,
+		modified: Option<SystemTime>,
+	},
+	Created {
+		dir: PathBuf,
+		target: PathBuf,
+		name: String,
+		is_dir: bool,
+		result: Result<(), String>,
+	},
+	Renamed {
+		dir: PathBuf,
+		from: PathBuf,
+		to: PathBuf,
+		name: String,
+		is_dir: bool,
+		result: Result<(), String>,
+	},
+	TransferReady {
+		sources: Vec<PathBuf>,
+		dest: PathBuf,
+		cut: bool,
+		taken: Vec<PathBuf>,
+	},
+	OpenWith {
+		generation: u64,
+		path: PathBuf,
+		kind: String,
+		all: Vec<Program>,
+	},
 }
 
 struct Message {
@@ -202,10 +265,16 @@ const FRAME: Duration = Duration::from_millis(6);
 const LOOK: Duration = Duration::from_secs(2);
 /// How long a message stays.
 const SAY: Duration = Duration::from_secs(5);
+/// How long a folder may take before the window says it is not answering.
+pub const STALL: Duration = Duration::from_secs(3);
+/// Small cap for create, rename and clash checks so stuck mounts cannot pile up threads.
+const MAX_OPS_WORKERS: usize = 4;
+/// Small cap for Open with lookups (`xdg-mime` can hang on a dead mount).
+const MAX_OPEN_WITH_WORKERS: usize = 2;
 
 pub struct TorenYaziApp {
 	pub ctx: egui::Context,
-	rt: Runtime,
+	rt: Option<Runtime>,
 	pub theme: Theme,
 	pub thumbs: Thumbs,
 	pub tabs: Vec<TabState>,
@@ -235,18 +304,31 @@ pub struct TorenYaziApp {
 	closing: Option<Instant>,
 	pub away: Away,
 	pub bookmarks: Vec<PathBuf>,
+	pub bookmarks_edited: bool,
 	pub drives: Vec<Drive>,
 	/// What is being dragged: the entry under the pointer, and all that goes with it.
 	pub dragging: Option<(FileEntry, Vec<PathBuf>)>,
 	/// Tiles beside each other in the grid, for the arrow keys.
 	pub grid_cols: usize,
 
+	pub(crate) dir_reader: DirReader,
+	pub(crate) stall_after: Duration,
+	dir_limiter: Arc<Mutex<DirLimiter>>,
 	dir_tx: mpsc::Sender<DirLoadResult>,
 	dir_rx: mpsc::Receiver<DirLoadResult>,
 	/// The number of the last request; older answers are not looked at.
 	dir_gen: Arc<AtomicU64>,
+	dir_loaded_gen: u64,
 	folder_changed: Option<SystemTime>,
 	looked: Instant,
+	/// Independent worker caps per place: one hung mount in one place never stops the others.
+	stat_active: Arc<AtomicUsize>,
+	search_active: Arc<AtomicUsize>,
+	prev_active: Arc<AtomicUsize>,
+	ops_active: Arc<AtomicUsize>,
+	open_with_active: Arc<AtomicUsize>,
+	open_with_gen: u64,
+	pending_ops: usize,
 
 	prev_tx: mpsc::Sender<PreviewResult>,
 	prev_rx: mpsc::Receiver<PreviewResult>,
@@ -259,6 +341,15 @@ pub struct TorenYaziApp {
 	scrolled_to: Option<(ViewMode, PathBuf)>,
 }
 
+impl Drop for TorenYaziApp {
+	fn drop(&mut self) {
+		// Closing the window must not wait for a worker stuck on a dead mount.
+		if let Some(rt) = self.rt.take() {
+			rt.shutdown_background();
+		}
+	}
+}
+
 impl TorenYaziApp {
 	pub fn new(ctx: &egui::Context, start_dir: PathBuf) -> Self {
 		let theme = Theme::read();
@@ -267,10 +358,14 @@ impl TorenYaziApp {
 		let (dir_tx, dir_rx) = mpsc::channel();
 		let (prev_tx, prev_rx) = mpsc::channel();
 		let (tx, events) = mpsc::channel();
+		let bookmarks = settings::load_bookmarks();
+		if bookmarks.is_empty() {
+			settings::find_default_bookmarks(tx.clone(), ctx.clone());
+		}
 		drives::watch(tx.clone(), ctx.clone());
 		let mut app = Self {
 			ctx: ctx.clone(),
-			rt: Runtime::new().expect("tokio runtime"),
+			rt: Some(Runtime::new().expect("tokio runtime")),
 			theme,
 			thumbs: Thumbs::new(ctx),
 			path_input: start_dir.to_string_lossy().into_owned(),
@@ -295,15 +390,27 @@ impl TorenYaziApp {
 			pasted: false,
 			closing: None,
 			away: Away::default(),
-			bookmarks: settings::load_bookmarks(),
+			bookmarks,
+			bookmarks_edited: false,
 			drives: Vec::new(),
 			dragging: None,
 			grid_cols: 1,
+			dir_reader: Arc::new(read_dir_entries),
+			stall_after: STALL,
+			dir_limiter: Arc::default(),
 			dir_tx,
 			dir_rx,
 			dir_gen: Arc::default(),
+			dir_loaded_gen: 0,
 			folder_changed: None,
 			looked: Instant::now(),
+			stat_active: Arc::default(),
+			search_active: Arc::default(),
+			prev_active: Arc::default(),
+			ops_active: Arc::default(),
+			open_with_active: Arc::default(),
+			open_with_gen: 0,
+			pending_ops: 0,
 			prev_tx,
 			prev_rx,
 			prev_gen: 0,
@@ -399,6 +506,82 @@ impl TorenYaziApp {
 				Event::Drives(drives) => self.drives = drives,
 				Event::Open(place) => self.navigate_to(place, None),
 				Event::Say(text) => self.say(text),
+				Event::Bookmarks(list) => {
+					if !self.bookmarks_edited && self.bookmarks.is_empty() {
+						self.bookmarks = list;
+					}
+				}
+				Event::FolderChanged { generation, cwd, modified } => {
+					if generation == self.dir_gen.load(Relaxed)
+						&& self.tab().cwd == cwd
+						&& self.tab().loaded
+						&& !self.tab().deep
+						&& modified != self.folder_changed
+					{
+						self.reload();
+					}
+				}
+				Event::Created { dir, target, name, is_dir, result } => {
+					self.pending_ops = self.pending_ops.saturating_sub(1);
+					match result {
+						Ok(()) => {
+							self.undos.push(vec![Step::Remove(target.clone())]);
+							if self.tab().cwd == dir {
+								self.tab_mut().pending_select = Some(target);
+								self.reload();
+							}
+						}
+						Err(e) => {
+							self.say(e);
+							if self.tab().cwd == dir && self.modal.is_none() {
+								self.ask(ModalKind::NewEntry { name, is_dir });
+							}
+						}
+					}
+				}
+				Event::Renamed { dir, from, to, name, is_dir, result } => {
+					self.pending_ops = self.pending_ops.saturating_sub(1);
+					match result {
+						Ok(()) => {
+							if to != from {
+								self.undos.push(vec![Step::Back { from: to.clone(), to: from }]);
+							}
+							if self.tab().cwd == dir {
+								self.tab_mut().pending_select = Some(to);
+								self.reload();
+							}
+						}
+						Err(e) => {
+							self.say(e);
+							if self.tab().cwd == dir && self.modal.is_none() {
+								self.ask(ModalKind::Rename { target: from, name, is_dir });
+							}
+						}
+					}
+				}
+				Event::TransferReady { sources, dest, cut, taken } => {
+					self.pending_ops = self.pending_ops.saturating_sub(1);
+					if taken.is_empty() {
+						self.transfer_with(sources, dest, cut, None);
+					} else if self.modal.is_none() {
+						self.ask(ModalKind::Clash { sources, dest, cut, taken });
+					} else {
+						self.ask_later(ModalKind::Clash { sources, dest, cut, taken });
+					}
+				}
+				Event::OpenWith { generation, path, kind, all } => {
+					self.pending_ops = self.pending_ops.saturating_sub(1);
+					if generation == self.open_with_gen {
+						if let Some(ModalKind::OpenWith { path: cur, kind: cur_kind, all: cur_all, .. }) =
+							&mut self.modal
+						{
+							if *cur == path {
+								*cur_kind = kind;
+								*cur_all = all;
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -486,12 +669,52 @@ impl TorenYaziApp {
 		if dest == trash_files_dir() {
 			return self.say("Use Delete to move things to the trash");
 		}
-		let taken = clashes(&sources, &dest);
-		if taken.is_empty() {
-			self.transfer_with(sources, dest, cut, None);
-		} else {
-			self.ask(ModalKind::Clash { sources, dest, cut, taken });
-		}
+		let Some(slot) = acquire_worker(&self.ops_active, MAX_OPS_WORKERS) else {
+			return self.say("Still waiting for an earlier change");
+		};
+		self.pending_ops += 1;
+		let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+		std::thread::spawn(move || {
+			let taken = clashes(&sources, &dest);
+			let _ = tx.send(Event::TransferReady { sources, dest, cut, taken });
+			drop(slot);
+			ctx.request_repaint();
+		});
+	}
+
+	pub fn create_entry(&mut self, dir: PathBuf, target: PathBuf, name: String, is_dir: bool) {
+		let Some(slot) = acquire_worker(&self.ops_active, MAX_OPS_WORKERS) else {
+			return self.say("Still waiting for an earlier change");
+		};
+		self.pending_ops += 1;
+		let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+		std::thread::spawn(move || {
+			let result = create(&target, is_dir);
+			let _ = tx.send(Event::Created { dir, target, name, is_dir, result });
+			drop(slot);
+			ctx.request_repaint();
+		});
+	}
+
+	pub fn rename_entry(
+		&mut self,
+		dir: PathBuf,
+		from: PathBuf,
+		to: PathBuf,
+		name: String,
+		is_dir: bool,
+	) {
+		let Some(slot) = acquire_worker(&self.ops_active, MAX_OPS_WORKERS) else {
+			return self.say("Still waiting for an earlier change");
+		};
+		self.pending_ops += 1;
+		let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+		std::thread::spawn(move || {
+			let result = rename(&from, &to);
+			let _ = tx.send(Event::Renamed { dir, from, to, name, is_dir, result });
+			drop(slot);
+			ctx.request_repaint();
+		});
 	}
 
 	pub fn transfer_with(
@@ -514,9 +737,27 @@ impl TorenYaziApp {
 	}
 
 	pub fn open_with(&mut self, path: PathBuf) {
-		let kind = open_with::kind_of(&path);
-		let all = open_with::programs(&kind);
-		self.ask(ModalKind::OpenWith { path, kind, all, filter: String::new(), always: false });
+		self.open_with_gen += 1;
+		let generation = self.open_with_gen;
+		self.ask(ModalKind::OpenWith {
+			path: path.clone(),
+			kind: String::new(),
+			all: Vec::new(),
+			filter: String::new(),
+			always: false,
+		});
+		let Some(slot) = acquire_worker(&self.open_with_active, MAX_OPEN_WITH_WORKERS) else {
+			return self.say("Still checking an earlier file");
+		};
+		self.pending_ops += 1;
+		let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+		std::thread::spawn(move || {
+			let kind = open_with::kind_of(&path);
+			let all = open_with::programs(&kind);
+			let _ = tx.send(Event::OpenWith { generation, path, kind, all });
+			drop(slot);
+			ctx.request_repaint();
+		});
 	}
 
 	/// A search in all folders begins when the person stops typing.
@@ -557,14 +798,20 @@ impl TorenYaziApp {
 		let number = self.dir_gen.fetch_add(1, Relaxed) + 1;
 		self.looked = Instant::now();
 		let tab = &mut self.tabs[self.active_tab];
+		if !tab.loaded && tab.load_started.is_none() {
+			tab.load_started = Some(Instant::now());
+		}
 		let cwd = tab.cwd.clone();
-		self.folder_changed = fs::metadata(&cwd).and_then(|m| m.modified()).ok();
 		let s = self.settings;
+		let rt = self.rt.as_ref().expect("runtime");
 		if tab.deep && !tab.filter.trim().is_empty() {
+			tab.pending_nav = None;
 			tab.loaded = false;
 			tab.entries = Arc::default();
 			spawn_search(
-				&self.rt,
+				rt,
+				&self.search_active,
+				self.dir_reader.clone(),
 				self.dir_tx.clone(),
 				number,
 				self.dir_gen.clone(),
@@ -577,31 +824,74 @@ impl TorenYaziApp {
 			);
 			return;
 		}
+		if let Some(pending) = &mut tab.pending_nav {
+			pending.generation = number;
+		}
 		let (tx, ctx) = (self.dir_tx.clone(), self.ctx.clone());
-		spawn_dir_load(&self.rt, tx, number, cwd, s.hidden, s.sort, s.reverse, ctx);
+		spawn_dir_load(
+			rt,
+			self.dir_limiter.clone(),
+			self.dir_reader.clone(),
+			self.dir_gen.clone(),
+			tx,
+			number,
+			cwd,
+			s.hidden,
+			s.sort,
+			s.reverse,
+			ctx,
+		);
 	}
 
 	/// Shows what another program did in this folder, such as a download.
 	fn look_for_changes(&mut self) {
-		if !self.ctx.input(|i| i.focused) || self.tab().deep {
+		if !self.ctx.input(|i| i.focused) || self.tab().deep || !self.tab().loaded {
 			return;
 		}
 		if self.looked.elapsed() >= LOOK {
 			self.looked = Instant::now();
-			let now = fs::metadata(&self.tab().cwd).and_then(|m| m.modified()).ok();
-			if now != self.folder_changed {
-				self.reload();
+			// At most one outstanding stat check: a dead mount must never spawn more threads.
+			if let Some(slot) = acquire_worker(&self.stat_active, 1) {
+				let generation = self.dir_gen.load(Relaxed);
+				let cwd = self.tab().cwd.clone();
+				let expected = self.folder_changed;
+				let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+				self.rt.as_ref().expect("runtime").spawn_blocking(move || {
+					let modified = fs::metadata(&cwd).and_then(|m| m.modified()).ok();
+					if modified != expected {
+						let _ = tx.send(Event::FolderChanged { generation, cwd, modified });
+						drop(slot);
+						ctx.request_repaint();
+					}
+				});
 			}
 		}
 		self.ctx.request_repaint_after(LOOK);
 	}
 
 	pub fn navigate_to(&mut self, dir: PathBuf, select_child: Option<PathBuf>) {
-		if fs::read_dir(&dir).is_err() {
-			self.say(format!("“{}” cannot be opened", name_of(&dir)));
-			return;
-		}
+		let folder_changed = self.folder_changed;
 		let tab = self.tab_mut();
+		if !(tab.cwd == dir && tab.pending_nav.is_some()) {
+			tab.pending_nav = Some(PendingNav {
+				generation: 0,
+				cwd: tab.cwd.clone(),
+				history: tab.history.clone(),
+				history_idx: tab.history_idx,
+				entries: tab.entries.clone(),
+				parent_entries: tab.parent_entries.clone(),
+				cursor: tab.cursor,
+				anchor: tab.anchor,
+				selected: tab.selected.clone(),
+				filter: tab.filter.clone(),
+				deep: tab.deep,
+				load_error: tab.load_error.clone(),
+				loaded: tab.loaded,
+				pending_select: tab.pending_select.clone(),
+				load_started: tab.load_started,
+				folder_changed,
+			});
+		}
 		if tab.cwd != dir {
 			tab.history.truncate(tab.history_idx + 1);
 			tab.history.push(dir.clone());
@@ -614,8 +904,15 @@ impl TorenYaziApp {
 	fn show(&mut self, dir: PathBuf) {
 		self.editing_path = false;
 		self.path_input = dir.to_string_lossy().into_owned();
+		let started =
+			(self.tab().cwd == dir && !self.tab().loaded).then(|| self.tab().load_started).flatten();
 		self.tab_mut().enter(dir);
+		if let Some(at) = started {
+			self.tab_mut().load_started = Some(at);
+		}
 		self.thumbs.new_folder();
+		// a look at the folder before, that is not answered, must not stop the next ones
+		self.stat_active = Arc::default();
 		self.reload();
 	}
 
@@ -632,6 +929,7 @@ impl TorenYaziApp {
 		let to = if forward { tab.history_idx + 1 } else { tab.history_idx.wrapping_sub(1) };
 		let Some(dir) = tab.history.get(to).cloned() else { return };
 		tab.history_idx = to;
+		tab.pending_nav = None;
 		self.show(dir);
 	}
 
@@ -652,6 +950,8 @@ impl TorenYaziApp {
 		self.active_tab = idx;
 		self.editing_path = false;
 		self.thumbs.new_folder();
+		// a look at the folder before, that is not answered, must not stop the next ones
+		self.stat_active = Arc::default();
 		self.reload();
 	}
 
@@ -715,13 +1015,17 @@ impl TorenYaziApp {
 		if target == self.last_preview_path {
 			return;
 		}
-		self.last_preview_path = target.clone();
 		self.preview_texture = None;
 		self.preview_kind = PreviewKind::Empty;
-		let Some(path) = target else { return };
 		self.prev_gen += 1;
-		spawn_preview(
-			&self.rt,
+		let Some(path) = target.clone() else {
+			self.last_preview_path = None;
+			return;
+		};
+		let started = spawn_preview(
+			self.rt.as_ref().expect("runtime"),
+			&self.prev_active,
+			self.dir_reader.clone(),
 			self.prev_tx.clone(),
 			self.prev_gen,
 			path,
@@ -729,6 +1033,9 @@ impl TorenYaziApp {
 			self.theme.dark,
 			self.ctx.clone(),
 		);
+		if started {
+			self.last_preview_path = target;
+		}
 	}
 
 	fn poll_workers(&mut self) {
@@ -736,14 +1043,54 @@ impl TorenYaziApp {
 			if res.generation != self.dir_gen.load(Relaxed) {
 				continue;
 			}
+			self.dir_loaded_gen = res.generation;
+			if res.error.is_some()
+				&& self.tab().pending_nav.as_ref().is_some_and(|p| p.generation == res.generation)
+			{
+				let failed = self.tab().cwd.clone();
+				let origin = self.tab_mut().pending_nav.take().expect("checked");
+				let tab = self.tab_mut();
+				tab.cwd = origin.cwd;
+				tab.history = origin.history;
+				tab.history_idx = origin.history_idx;
+				tab.entries = origin.entries;
+				tab.parent_entries = origin.parent_entries;
+				tab.cursor = origin.cursor;
+				tab.anchor = origin.anchor;
+				tab.selected = origin.selected;
+				tab.filter = origin.filter;
+				tab.deep = origin.deep;
+				tab.load_error = origin.load_error;
+				tab.loaded = origin.loaded;
+				tab.pending_select = origin.pending_select;
+				tab.load_started = origin.load_started;
+				let need_reload = !tab.loaded && tab.cwd != failed;
+				if !tab.loaded && tab.cwd == failed {
+					tab.load_error = res.error;
+					tab.loaded = true;
+					tab.load_started = None;
+				}
+				self.folder_changed = origin.folder_changed;
+				self.editing_path = false;
+				self.path_input = self.tab().cwd.to_string_lossy().into_owned();
+				self.last_preview_path = None;
+				self.say(format!("“{}” cannot be opened", name_of(&failed)));
+				if need_reload {
+					self.reload();
+				}
+				continue;
+			}
 			let tab = self.tab_mut();
 			let current = tab.current_entry().map(|e| e.path.clone());
+			let deep = tab.deep;
+			tab.pending_nav = None;
 			tab.entries = res.entries;
-			if !tab.deep {
+			if !deep {
 				tab.parent_entries = res.parent_entries;
 			}
 			tab.load_error = res.error;
 			tab.loaded = true;
+			tab.load_started = None;
 			let there: HashSet<&PathBuf> = tab.entries.iter().map(|e| &e.path).collect();
 			tab.selected.retain(|p| there.contains(p));
 			// The same one stays the current one when others came before it: a key would
@@ -758,6 +1105,9 @@ impl TorenYaziApp {
 				}
 			}
 			tab.cursor = tab.cursor.min(tab.filtered_indices().len().saturating_sub(1));
+			if !deep {
+				self.folder_changed = res.modified;
+			}
 			self.last_preview_path = None;
 		}
 
@@ -910,7 +1260,7 @@ impl TorenYaziApp {
 				// its record would not find it any more
 				self.say("Restore it first, to give it another name");
 			} else if let Some(e) = self.tab().current_entry().cloned() {
-				self.ask(ModalKind::Rename { target: e.path, name: e.name });
+				self.ask(ModalKind::Rename { target: e.path, name: e.name, is_dir: e.is_dir });
 			}
 		} else if pressed(Key::A) && !self.is_in_trash() {
 			self.ask(ModalKind::NewEntry { name: String::new(), is_dir: m.shift });
@@ -966,6 +1316,29 @@ impl eframe::App for TorenYaziApp {
 }
 
 impl TorenYaziApp {
+	#[cfg(test)]
+	pub fn is_busy(&self) -> bool {
+		self.dir_loaded_gen != self.dir_gen.load(Relaxed)
+			|| self.pending_ops > 0
+			|| self.stat_active.load(Relaxed) > 0
+	}
+
+	#[cfg(test)]
+	pub fn dir_workers_in_flight(&self) -> usize {
+		self.dir_limiter.lock().map(|s| s.in_flight()).unwrap_or(0)
+	}
+
+	#[cfg(test)]
+	pub fn set_stat_check_stuck(&mut self) {
+		self.stat_active.store(1, Relaxed);
+		self.looked = Instant::now() - LOOK * 2;
+	}
+
+	#[cfg(test)]
+	pub fn stat_checks_in_flight(&self) -> usize {
+		self.stat_active.load(Relaxed)
+	}
+
 	pub fn frame(&mut self, ctx: &egui::Context) {
 		self.poll_workers();
 		self.poll_jobs();

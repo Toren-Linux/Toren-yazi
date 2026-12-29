@@ -7,8 +7,8 @@ use eframe::egui::{self, Align, Color32, Id, Key, Layout, Margin, RichText, Stro
 
 use crate::app::{CompressFormat, ModalKind, TorenYaziApp, things};
 use crate::drives;
-use crate::fs_worker::{FileEntry, create, format_size, rename};
-use crate::jobs::{Clash, Step, Work, size_of};
+use crate::fs_worker::{FileEntry, format_size};
+use crate::jobs::{Clash, Work, size_of};
 use crate::open_with::{self, Program};
 use crate::theme::{Theme, strong};
 
@@ -44,10 +44,10 @@ impl TorenYaziApp {
 					field(ui, name, new, None);
 					buttons(ui, &t, "Create", false, enter, !name.trim().is_empty())
 				}
-				ModalKind::Rename { name, target } => {
+				ModalKind::Rename { name, is_dir, .. } => {
 					title(ui, &t, "Rename");
 					// The name without its ending is what is mostly changed
-					let ending = if target.is_dir() { None } else { Path::new(name.as_str()).extension() };
+					let ending = if *is_dir { None } else { Path::new(name.as_str()).extension() };
 					let stem =
 						name.chars().count() - ending.map_or(0, |e| e.to_string_lossy().chars().count() + 1);
 					field(ui, name, new, Some(stem));
@@ -233,7 +233,8 @@ impl TorenYaziApp {
 			Answer::With(program) => {
 				if let ModalKind::OpenWith { path, kind, always, .. } = modal {
 					if always && !kind.is_empty() {
-						open_with::always(&program, &kind);
+						let program = program.clone();
+						std::thread::spawn(move || open_with::always(&program, &kind));
 					}
 					open_with::open(&program, &path);
 				}
@@ -249,33 +250,11 @@ impl TorenYaziApp {
 		match modal {
 			ModalKind::NewEntry { name, is_dir } => {
 				let target = here.join(name.trim().trim_start_matches('/'));
-				match create(&target, is_dir) {
-					Ok(()) => {
-						self.undos.push(vec![Step::Remove(target.clone())]);
-						self.tab_mut().pending_select = Some(target);
-						self.reload();
-					}
-					Err(e) => {
-						self.say(e);
-						self.ask(ModalKind::NewEntry { name, is_dir });
-					}
-				}
+				self.create_entry(here, target, name, is_dir);
 			}
-			ModalKind::Rename { target, name } => {
+			ModalKind::Rename { target, name, is_dir } => {
 				let to = target.with_file_name(name.trim().replace('/', "-"));
-				match rename(&target, &to) {
-					Ok(()) => {
-						if to != target {
-							self.undos.push(vec![Step::Back { from: to.clone(), to: target }]);
-						}
-						self.tab_mut().pending_select = Some(to);
-						self.reload();
-					}
-					Err(e) => {
-						self.say(e);
-						self.ask(ModalKind::Rename { target, name });
-					}
-				}
+				self.rename_entry(here, target, to, name, is_dir);
 			}
 			ModalKind::ConfirmDelete { targets } if in_trash => self.delete_items(targets),
 			ModalKind::ConfirmDelete { targets } => self.trash_items(targets),

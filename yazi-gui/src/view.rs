@@ -1,6 +1,5 @@
 //! How the window looks: side bar, toolbar, the three views of a folder, the preview.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
@@ -187,14 +186,10 @@ impl TorenYaziApp {
 		}
 		if let Some(idx) = unpin {
 			self.bookmarks.remove(idx);
+			self.bookmarks_edited = true;
 			save_bookmarks(&self.bookmarks);
 		}
 		if let Some((dir, new_tab)) = go {
-			if dir == trash {
-				// for the person alone, as the desktop makes it
-				use std::os::unix::fs::DirBuilderExt;
-				let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&trash);
-			}
 			if new_tab {
 				self.open_tab(dir);
 			} else {
@@ -264,6 +259,7 @@ impl TorenYaziApp {
 	fn pin(&mut self, dir: PathBuf) {
 		self.say(format!("Pinned “{}”", name_of(&dir)));
 		self.bookmarks.push(dir);
+		self.bookmarks_edited = true;
 		save_bookmarks(&self.bookmarks);
 	}
 
@@ -658,11 +654,23 @@ impl TorenYaziApp {
 		if !tab.filtered_indices().is_empty() {
 			return false;
 		}
+		let stalled = !tab.loaded
+			&& tab.load_error.is_none()
+			&& tab.load_started.is_some_and(|at| at.elapsed() >= self.stall_after);
 		let (title, more) = if let Some(e) = &tab.load_error {
 			("This folder cannot be shown".to_string(), e.clone())
 		} else if !tab.loaded && tab.deep && !tab.filter.is_empty() {
 			("Searching…".to_string(), String::new())
+		} else if stalled {
+			(
+				format!("“{}” is not answering", name_of(&tab.cwd)),
+				"You can go back or open another folder".to_string(),
+			)
 		} else if !tab.loaded {
+			if let Some(at) = tab.load_started {
+				let left = self.stall_after.saturating_sub(at.elapsed());
+				ui.ctx().request_repaint_after(left);
+			}
 			return true;
 		} else if !tab.filter.is_empty() {
 			(
@@ -1131,7 +1139,11 @@ impl TorenYaziApp {
 		}
 		ui.separator();
 		if one && item(ui, "Rename", "F2") {
-			self.ask(ModalKind::Rename { target: entry.path.clone(), name: entry.name.clone() });
+			self.ask(ModalKind::Rename {
+				target: entry.path.clone(),
+				name: entry.name.clone(),
+				is_dir: entry.is_dir,
+			});
 		}
 		if is_archive_path(&entry.path) && item(ui, "Extract here", "") {
 			let dest = entry.path.parent().unwrap_or(&self.tab().cwd).to_path_buf();

@@ -97,7 +97,7 @@ impl Settings {
 pub fn load_bookmarks() -> Vec<PathBuf> {
 	match serde_json::from_value::<Vec<PathBuf>>(read("bookmarks.json")) {
 		Ok(list) if !list.is_empty() => list,
-		_ => default_bookmarks(),
+		_ => Vec::new(),
 	}
 }
 
@@ -105,7 +105,15 @@ pub fn save_bookmarks(bookmarks: &[PathBuf]) {
 	write("bookmarks.json", &json!(bookmarks));
 }
 
-fn default_bookmarks() -> Vec<PathBuf> {
+/// Checks default side-bar folders off the window's thread, in parallel so one dead
+/// mount does not hide the rest.
+pub fn find_default_bookmarks(
+	tx: std::sync::mpsc::Sender<crate::app::Event>,
+	ctx: eframe::egui::Context,
+) {
+	if cfg!(test) {
+		return;
+	}
 	let home = dirs::home_dir();
 	let candidates = [
 		(dirs::desktop_dir(), "Desktop"),
@@ -115,15 +123,42 @@ fn default_bookmarks() -> Vec<PathBuf> {
 		(dirs::picture_dir(), "Pictures"),
 		(dirs::video_dir(), "Videos"),
 	];
-	let mut out = Vec::new();
-	for (own, name) in candidates {
-		if let Some(p) = own.or_else(|| home.as_ref().map(|h| h.join(name))) {
-			if p.is_dir() && !out.contains(&p) && Some(&p) != home.as_ref() {
+	let paths: Vec<PathBuf> = candidates
+		.into_iter()
+		.filter_map(|(own, name)| own.or_else(|| home.as_ref().map(|h| h.join(name))))
+		.collect();
+	std::thread::spawn(move || {
+		let (part_tx, part_rx) = std::sync::mpsc::channel();
+		let total = paths.len();
+		for (idx, p) in paths.into_iter().enumerate() {
+			let part_tx = part_tx.clone();
+			std::thread::spawn(move || {
+				let ok = p.is_dir();
+				let _ = part_tx.send((idx, p, ok));
+			});
+		}
+		drop(part_tx);
+		let mut found = Vec::new();
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+		for _ in 0..total {
+			let wait = deadline.saturating_duration_since(std::time::Instant::now());
+			match part_rx.recv_timeout(wait) {
+				Ok((idx, p, true)) => found.push((idx, p)),
+				Ok(_) => {}
+				Err(_) => break,
+			}
+		}
+		found.sort_by_key(|(idx, _)| *idx);
+		let mut out = Vec::new();
+		for (_, p) in found {
+			if !out.contains(&p) && Some(&p) != home.as_ref() {
 				out.push(p);
 			}
 		}
-	}
-	out
+		if !out.is_empty() && tx.send(crate::app::Event::Bookmarks(out)).is_ok() {
+			ctx.request_repaint();
+		}
+	});
 }
 
 /// Disks that are open, as the desktop mounts them.

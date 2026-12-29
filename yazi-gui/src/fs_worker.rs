@@ -1,12 +1,13 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, mpsc};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, Local};
 use eframe::egui;
@@ -75,6 +76,63 @@ pub struct DirLoadResult {
 	pub entries: Arc<Vec<FileEntry>>,
 	pub parent_entries: Arc<Vec<FileEntry>>,
 	pub error: Option<String>,
+	pub modified: Option<SystemTime>,
+}
+
+/// The one function a worker calls to list a folder; tests swap in a blocking stand-in.
+pub type DirReader =
+	Arc<dyn Fn(&Path, bool, SortBy, bool) -> Result<Vec<FileEntry>, String> + Send + Sync>;
+
+/// Holds one slot in a small worker cap until the task finishes or panics.
+pub struct WorkerSlot(Arc<AtomicUsize>);
+
+impl Drop for WorkerSlot {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, Relaxed);
+	}
+}
+
+pub fn acquire_worker(active: &Arc<AtomicUsize>, limit: usize) -> Option<WorkerSlot> {
+	let mut cur = active.load(Relaxed);
+	loop {
+		if cur >= limit {
+			return None;
+		}
+		match active.compare_exchange_weak(cur, cur + 1, Relaxed, Relaxed) {
+			Ok(_) => return Some(WorkerSlot(active.clone())),
+			Err(now) => cur = now,
+		}
+	}
+}
+
+/// Folders read at once, each by one worker. Those on a server that is gone stay
+/// until it answers; far below what the pool has room for, and far above what a
+/// person opens.
+const MAX_DIR_WORKERS: usize = 64;
+/// Searches at once: one that is not wanted any more ends at its next folder.
+const MAX_SEARCH_WORKERS: usize = 64;
+
+/// One reading of a folder that was asked for.
+struct DirRequest {
+	generation: u64,
+	show_hidden: bool,
+	sort_by: SortBy,
+	reverse: bool,
+	tx: mpsc::Sender<DirLoadResult>,
+	ctx: egui::Context,
+}
+
+/// The folders being read, each with the newest request that came meanwhile.
+#[derive(Default)]
+pub struct DirLimiter {
+	busy: HashMap<PathBuf, Option<DirRequest>>,
+}
+
+#[cfg(test)]
+impl DirLimiter {
+	pub fn in_flight(&self) -> usize {
+		self.busy.len()
+	}
 }
 
 fn when(then: DateTime<Local>, now: DateTime<Local>) -> String {
@@ -173,6 +231,9 @@ pub fn sort_entries(entries: &mut [FileEntry], sort_by: SortBy, reverse: bool) {
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_dir_load(
 	rt: &Runtime,
+	limiter: Arc<Mutex<DirLimiter>>,
+	reader: DirReader,
+	wanted: Arc<AtomicU64>,
 	tx: mpsc::Sender<DirLoadResult>,
 	generation: u64,
 	dir: PathBuf,
@@ -181,31 +242,57 @@ pub fn spawn_dir_load(
 	reverse: bool,
 	ctx: egui::Context,
 ) {
+	let mut request = DirRequest { generation, show_hidden, sort_by, reverse, tx, ctx };
+	{
+		let Ok(mut state) = limiter.lock() else { return };
+		if let Some(next) = state.busy.get_mut(&dir) {
+			// Its worker reads it once more when it is done
+			*next = Some(request);
+			return;
+		}
+		if state.busy.len() >= MAX_DIR_WORKERS {
+			return;
+		}
+		state.busy.insert(dir.clone(), None);
+	}
 	rt.spawn_blocking(move || {
-		let parent_entries = dir
-			.parent()
-			.and_then(|p| read_dir_entries(p, show_hidden, sort_by, reverse).ok())
-			.map(Arc::new)
-			.unwrap_or_default();
-		match read_dir_entries(&dir, show_hidden, sort_by, reverse) {
-			Ok(entries) => {
+		loop {
+			let DirRequest { generation, show_hidden, sort_by, reverse, tx, ctx } = request;
+			if wanted.load(Relaxed) == generation {
+				if dir == trash_files_dir() {
+					// for the person alone, as the desktop makes it
+					use std::os::unix::fs::DirBuilderExt;
+					let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+				}
+				// taken first: a change while it is read is then seen at the next look
+				let modified = fs::metadata(&dir).and_then(|m| m.modified()).ok();
+				let read = reader(&dir, show_hidden, sort_by, reverse);
+				let parent = dir
+					.parent()
+					.filter(|p| read.is_ok() && limiter.lock().is_ok_and(|s| !s.busy.contains_key(*p)))
+					.and_then(|p| reader(p, show_hidden, sort_by, reverse).ok());
+				let (entries, error) = match read {
+					Ok(entries) => (entries, None),
+					Err(e) => (Vec::new(), Some(e)),
+				};
 				let _ = tx.send(DirLoadResult {
 					generation,
 					entries: Arc::new(entries),
-					parent_entries,
-					error: None,
+					parent_entries: Arc::new(parent.unwrap_or_default()),
+					error,
+					modified,
 				});
+				ctx.request_repaint();
 			}
-			Err(err) => {
-				let _ = tx.send(DirLoadResult {
-					generation,
-					entries: Arc::default(),
-					parent_entries,
-					error: Some(err),
-				});
+			let Ok(mut state) = limiter.lock() else { return };
+			match state.busy.get_mut(&dir).and_then(Option::take) {
+				Some(next) => request = next,
+				None => {
+					state.busy.remove(&dir);
+					return;
+				}
 			}
 		}
-		ctx.request_repaint();
 	});
 }
 
@@ -828,6 +915,8 @@ pub fn compress_items(
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_search(
 	rt: &Runtime,
+	active: &Arc<AtomicUsize>,
+	reader: DirReader,
 	tx: mpsc::Sender<DirLoadResult>,
 	generation: u64,
 	wanted: Arc<AtomicU64>,
@@ -839,6 +928,9 @@ pub fn spawn_search(
 	ctx: egui::Context,
 ) {
 	const MOST: usize = 3000;
+	let Some(slot) = acquire_worker(active, MAX_SEARCH_WORKERS) else {
+		return;
+	};
 	rt.spawn_blocking(move || {
 		let words = words.to_lowercase();
 		let mut found: Vec<FileEntry> = Vec::new();
@@ -848,17 +940,20 @@ pub fn spawn_search(
 			let mut entries = found.clone();
 			sort_entries(&mut entries, sort_by, reverse);
 			let entries = Arc::new(entries);
-			let _ =
-				tx.send(DirLoadResult { generation, entries, parent_entries: Arc::default(), error: None });
+			let _ = tx.send(DirLoadResult {
+				generation,
+				entries,
+				parent_entries: Arc::default(),
+				error: None,
+				modified: None,
+			});
 			ctx.request_repaint();
 		};
 		while let Some(folder) = todo.pop_front() {
 			if wanted.load(Relaxed) != generation {
 				return;
 			}
-			for mut entry in
-				read_dir_entries(&folder, show_hidden, SortBy::Name, false).unwrap_or_default()
-			{
+			for mut entry in reader(&folder, show_hidden, SortBy::Name, false).unwrap_or_default() {
 				if entry.is_dir && !entry.is_symlink {
 					todo.push_back(entry.path.clone());
 				}
@@ -877,6 +972,8 @@ pub fn spawn_search(
 			}
 		}
 		tell(&found);
+		drop(slot);
+		ctx.request_repaint();
 	});
 }
 

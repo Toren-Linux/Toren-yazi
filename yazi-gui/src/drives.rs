@@ -30,33 +30,60 @@ pub fn watch(tx: mpsc::Sender<Event>, ctx: egui::Context) {
 	if cfg!(test) {
 		return;
 	}
+	// Read gvfs entries on their own thread so a hung gvfsd-fuse cannot hide changes
+	// in /proc/partitions or /proc/mounts.
+	let (remote_tx, remote_rx) = mpsc::channel::<Vec<String>>();
+	std::thread::spawn(move || {
+		let mut last_remote = None;
+		loop {
+			let now = remote_folders();
+			if last_remote.as_ref() != Some(&now) {
+				last_remote = Some(now.clone());
+				if remote_tx.send(now).is_err() {
+					return;
+				}
+			}
+			std::thread::sleep(Duration::from_secs(2));
+		}
+	});
 	std::thread::spawn(move || {
 		let mut last = None;
+		let mut last_disks = Value::Null;
+		let mut remote = remote_rx.recv_timeout(Duration::from_millis(200)).unwrap_or_default();
 		loop {
+			while let Ok(fresh) = remote_rx.try_recv() {
+				remote = fresh;
+			}
 			// cheap to read; only when it is different the drives are asked for
 			let read = |f: &str| fs::read_to_string(f).unwrap_or_default();
-			let remote: Vec<String> = remote_folders();
-			let now = (read("/proc/partitions"), read("/proc/mounts"), remote);
+			let now = (read("/proc/partitions"), read("/proc/mounts"), remote.clone());
 			if last.as_ref() != Some(&now) {
-				let found = all(&lsblk(), &now.1, &now.2);
+				if let Some(disks) = lsblk() {
+					last_disks = disks;
+				}
+				let found = all(&last_disks, &now.1, &now.2);
 				last = Some(now);
 				if tx.send(Event::Drives(found)).is_err() {
 					return;
 				}
 				ctx.request_repaint();
 			}
-			std::thread::sleep(Duration::from_secs(2));
+			match remote_rx.recv_timeout(Duration::from_secs(2)) {
+				Ok(fresh) => remote = fresh,
+				Err(mpsc::RecvTimeoutError::Timeout) => {}
+				Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_secs(2)),
+			}
 		}
 	});
 }
 
-fn lsblk() -> Value {
-	Command::new("lsblk")
-		.args(["-J", "-o", "PATH,LABEL,SIZE,MOUNTPOINT,RM,HOTPLUG,FSTYPE"])
+fn lsblk() -> Option<Value> {
+	Command::new("timeout")
+		.args(["5", "lsblk", "-J", "-o", "PATH,LABEL,SIZE,MOUNTPOINT,RM,HOTPLUG,FSTYPE"])
 		.output()
 		.ok()
+		.filter(|o| o.status.success())
 		.and_then(|o| serde_json::from_slice(&o.stdout).ok())
-		.unwrap_or_default()
 }
 
 /// Where the desktop shows what is not a disk: /run/user/1000/gvfs

@@ -80,7 +80,7 @@ impl Person {
 		for n in 0..300 {
 			std::thread::sleep(Duration::from_millis(12));
 			self.frame(vec![], NONE);
-			if n >= 5 && self.app.jobs.is_empty() {
+			if n >= 5 && self.app.jobs.is_empty() && !self.app.is_busy() {
 				break;
 			}
 		}
@@ -659,5 +659,213 @@ fn minimise_and_close() {
 	assert!(me.asked.contains(&Ask::Minimized(true)) && !me.asked.contains(&Ask::Close));
 	me.click("\u{e5cd}");
 	assert!(me.asked.contains(&Ask::Close));
+	me.done();
+}
+
+struct Gate {
+	open: std::sync::Mutex<bool>,
+	cv: std::sync::Condvar,
+}
+
+impl Gate {
+	fn closed() -> std::sync::Arc<Self> {
+		std::sync::Arc::new(Self { open: std::sync::Mutex::new(false), cv: std::sync::Condvar::new() })
+	}
+
+	fn wait(&self) {
+		let mut open = self.open.lock().unwrap();
+		while !*open {
+			open = self.cv.wait(open).unwrap();
+		}
+	}
+
+	fn set(&self, val: bool) {
+		*self.open.lock().unwrap() = val;
+		if val {
+			self.cv.notify_all();
+		}
+	}
+}
+
+struct OpenOnDrop(std::sync::Arc<Gate>);
+
+impl Drop for OpenOnDrop {
+	fn drop(&mut self) {
+		self.0.set(true);
+	}
+}
+
+fn fake_file(dir: &Path, name: &str) -> crate::fs_worker::FileEntry {
+	crate::fs_worker::FileEntry {
+		name: name.to_string(),
+		path: dir.join(name),
+		is_dir: false,
+		is_symlink: false,
+		size: 1,
+		modified_secs: 0,
+		mode: 0o644,
+		within: None,
+	}
+}
+
+#[test]
+fn a_blocked_folder_does_not_freeze_the_window() {
+	use std::sync::Arc;
+	use std::time::Instant;
+
+	let mut me = Person::new("blocked");
+	let blocked = me.dir.join("blocked");
+	let other = me.dir.join("Work");
+	let gate = Gate::closed();
+	let _release = OpenOnDrop(gate.clone());
+	let (b, g) = (blocked.clone(), gate.clone());
+	me.app.stall_after = Duration::from_millis(80);
+	me.app.dir_reader = Arc::new(move |path, hidden, sort, rev| {
+		if path == b {
+			g.wait();
+			return Ok(vec![fake_file(path, "late.txt")]);
+		}
+		crate::fs_worker::read_dir_entries(path, hidden, sort, rev)
+	});
+
+	let started = Instant::now();
+	me.app.navigate_to(blocked.clone(), None);
+	assert!(started.elapsed() < Duration::from_millis(200), "navigate_to blocked");
+	me.frame(vec![], NONE);
+	assert_eq!(me.here(), blocked);
+	assert!(!me.sees("is not answering"));
+
+	std::thread::sleep(Duration::from_millis(100));
+	me.frame(vec![], NONE);
+	assert!(me.sees("“blocked” is not answering"));
+
+	// The rest of the window still works, and another folder still loads while one hangs.
+	// Send the key directly without `wait()`, because tab 2 starts on the blocked folder.
+	for pressed in [true, false] {
+		let event =
+			Event::Key { key: Key::T, physical_key: None, pressed, repeat: false, modifiers: CTRL };
+		me.frame(vec![event], CTRL);
+	}
+	assert_eq!(me.app.tabs.len(), 2);
+	me.app.navigate_to(other.clone(), None);
+	me.wait();
+	assert_eq!(me.here(), other);
+	assert!(me.sees("inner.txt"));
+
+	// Unblocking the folder we already left drops its late answer.
+	gate.set(true);
+	for _ in 0..100 {
+		if me.app.dir_workers_in_flight() == 0 {
+			break;
+		}
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	assert_eq!(me.app.dir_workers_in_flight(), 0);
+	me.wait();
+	assert_eq!(me.here(), other);
+	assert!(me.sees("inner.txt") && !me.sees("late.txt"));
+
+	// When still at the blocked folder, its list appears once it answers.
+	gate.set(false);
+	me.app.navigate_to(blocked.clone(), None);
+	std::thread::sleep(Duration::from_millis(100));
+	me.frame(vec![], NONE);
+	assert!(me.sees("“blocked” is not answering"));
+	gate.set(true);
+	me.wait();
+	assert!(me.sees("late.txt"));
+	me.done();
+}
+
+#[test]
+fn repeated_navigation_to_a_blocked_folder_does_not_pile_up_threads() {
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+	let mut me = Person::new("many_blocked");
+	let blocked = me.dir.join("blocked");
+	let gate = Gate::closed();
+	let _release = OpenOnDrop(gate.clone());
+	let calls = Arc::new(AtomicUsize::new(0));
+	let (b, g, c) = (blocked.clone(), gate.clone(), calls.clone());
+	me.app.dir_reader = Arc::new(move |path, hidden, sort, rev| {
+		if path == b {
+			c.fetch_add(1, Relaxed);
+			g.wait();
+			return Ok(vec![fake_file(path, "late.txt")]);
+		}
+		crate::fs_worker::read_dir_entries(path, hidden, sort, rev)
+	});
+
+	for _ in 0..10 {
+		me.app.navigate_to(blocked.clone(), None);
+	}
+	for _ in 0..100 {
+		if calls.load(Relaxed) > 0 {
+			break;
+		}
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	std::thread::sleep(Duration::from_millis(20));
+	assert!(calls.load(Relaxed) <= 1, "one worker per blocked folder");
+	assert_eq!(me.app.dir_workers_in_flight(), 1);
+	gate.set(true);
+	me.wait();
+	assert!(me.sees("late.txt"), "the last request is answered");
+	me.done();
+}
+
+#[test]
+fn an_unreadable_folder_stays_put_without_polluting_history() {
+	let mut me = Person::new("unreadable");
+	let work = me.dir.join("Work");
+	me.double_click("Work");
+	me.key(Key::ArrowLeft, Modifiers::ALT);
+	assert_eq!(me.here(), me.dir);
+	let before = me.app.tab().history.clone();
+	assert_eq!(before, [me.dir.clone(), work]);
+
+	me.app.navigate_to(me.dir.join("missing"), None);
+	me.wait();
+	assert_eq!(me.here(), me.dir);
+	assert!(me.sees("“missing” cannot be opened"));
+	assert_eq!(me.app.tab().history, before);
+	assert_eq!(me.app.tab().history_idx, 0);
+	me.done();
+}
+
+#[test]
+fn look_for_changes_starts_at_most_one_check() {
+	let mut me = Person::new("stat_cap");
+	me.app.set_stat_check_stuck();
+	for _ in 0..10 {
+		me.frame(vec![], NONE);
+	}
+	assert_eq!(me.app.stat_checks_in_flight(), 1);
+	me.done();
+}
+
+#[test]
+fn many_dead_folders_leave_room_for_the_next() {
+	use std::sync::Arc;
+
+	let mut me = Person::new("dead");
+	let gate = Gate::closed();
+	let _release = OpenOnDrop(gate.clone());
+	let g = gate.clone();
+	me.app.dir_reader = Arc::new(move |path, hidden, sort, rev| {
+		if path.to_string_lossy().contains("dead-") {
+			g.wait();
+		}
+		crate::fs_worker::read_dir_entries(path, hidden, sort, rev)
+	});
+	for n in 0..12 {
+		me.app.navigate_to(me.dir.join(format!("dead-{n}")), None);
+		me.frame(vec![], NONE);
+	}
+	me.app.navigate_to(me.dir.join("Work"), None);
+	me.wait();
+	assert!(me.sees("inner.txt"));
+	gate.set(true);
 	me.done();
 }

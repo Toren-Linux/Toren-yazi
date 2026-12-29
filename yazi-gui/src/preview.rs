@@ -1,7 +1,8 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, mpsc};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, LazyLock, mpsc};
 
 use eframe::egui::{self, ColorImage};
 use syntect::easy::HighlightLines;
@@ -9,7 +10,7 @@ use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 use tokio::runtime::Runtime;
 
-use crate::fs_worker::{FileEntry, SortBy, read_dir_entries};
+use crate::fs_worker::{DirReader, FileEntry, SortBy, acquire_worker};
 use crate::thumbs::{has_still, is_picture, still};
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
@@ -48,25 +49,36 @@ pub struct PreviewResult {
 	pub kind: PreviewKind,
 }
 
+/// Previews made at once; those of files that do not answer stay until they do.
+const MAX_PREVIEW_WORKERS: usize = 32;
+
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_preview(
 	rt: &Runtime,
+	active: &Arc<AtomicUsize>,
+	reader: DirReader,
 	tx: mpsc::Sender<PreviewResult>,
 	generation: u64,
 	path: PathBuf,
 	show_hidden: bool,
 	dark: bool,
 	ctx: egui::Context,
-) {
+) -> bool {
+	let Some(slot) = acquire_worker(active, MAX_PREVIEW_WORKERS) else {
+		return false;
+	};
 	rt.spawn_blocking(move || {
-		let kind = build_preview(&path, show_hidden, dark);
+		let kind = build_preview(&path, show_hidden, dark, &reader);
 		let _ = tx.send(PreviewResult { generation, kind });
+		drop(slot);
 		ctx.request_repaint();
 	});
+	true
 }
 
-fn build_preview(path: &Path, show_hidden: bool, dark: bool) -> PreviewKind {
+fn build_preview(path: &Path, show_hidden: bool, dark: bool, reader: &DirReader) -> PreviewKind {
 	if path.is_dir() {
-		return match read_dir_entries(path, show_hidden, SortBy::Name, false) {
+		return match reader(path, show_hidden, SortBy::Name, false) {
 			Ok(mut entries) => {
 				entries.truncate(120);
 				PreviewKind::Directory(entries)
@@ -148,7 +160,15 @@ mod tests {
 		let pipe = std::env::temp_dir().join(format!("toren_files_pipe_{}", std::process::id()));
 		let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
 		assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-		assert!(matches!(build_preview(&pipe, false, true), PreviewKind::Binary));
+		assert!(matches!(
+			build_preview(
+				&pipe,
+				false,
+				true,
+				&(Arc::new(crate::fs_worker::read_dir_entries) as DirReader)
+			),
+			PreviewKind::Binary
+		));
 		std::fs::remove_file(&pipe).unwrap();
 	}
 }
