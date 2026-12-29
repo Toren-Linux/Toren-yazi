@@ -145,6 +145,8 @@ pub struct TorenYaziApp {
 	last_preview_path: Option<PathBuf>,
 	preview_kind: PreviewKind,
 	preview_texture: Option<TextureHandle>,
+	/// The view and entry the list last scrolled to.
+	scrolled_to: Option<(ViewMode, PathBuf)>,
 }
 
 impl TorenYaziApp {
@@ -186,6 +188,7 @@ impl TorenYaziApp {
 			last_preview_path: None,
 			preview_kind: PreviewKind::Empty,
 			preview_texture: None,
+			scrolled_to: None,
 		};
 		app.reload_active();
 		app
@@ -310,6 +313,16 @@ impl TorenYaziApp {
 			return tab.selected.iter().cloned().collect();
 		}
 		tab.current_entry().map(|e| vec![e.path.clone()]).unwrap_or_default()
+	}
+
+	/// Whether the list has to scroll to the current entry: only when that is
+	/// another one than before. Every scroll asks for a new frame, so scrolling
+	/// in each frame would redraw the window for ever.
+	fn cursor_moved(&mut self) -> bool {
+		let now = self.tab().current_entry().map(|e| (self.view_mode, e.path.clone()));
+		let moved = now != self.scrolled_to;
+		self.scrolled_to = now;
+		moved
 	}
 
 	fn request_preview_if_needed(&mut self) {
@@ -1361,6 +1374,7 @@ impl TorenYaziApp {
 			ui.label(RichText::new(err).color(self.palette.danger));
 			return;
 		}
+		let scroll = self.cursor_moved();
 		let visible = self.tab().filtered_indices();
 		let cursor = self.tab().cursor;
 		let entries = self.tab().entries.clone();
@@ -1379,7 +1393,7 @@ impl TorenYaziApp {
 						let is_cur = vis_idx == cursor;
 						let is_marked = selected_set.contains(&entry.path);
 						let resp = self.paint_grid_tile(ui, entry, is_cur, is_marked);
-						if is_cur {
+						if is_cur && scroll {
 							resp.scroll_to_me(Some(Align::Center));
 						}
 						self.attach_entry_interactions(&resp, vis_idx, entry);
@@ -1430,6 +1444,7 @@ impl TorenYaziApp {
 		});
 		ui.separator();
 
+		let scroll = self.cursor_moved();
 		let visible = self.tab().filtered_indices();
 		let cursor = self.tab().cursor;
 		let entries = self.tab().entries.clone();
@@ -1445,7 +1460,7 @@ impl TorenYaziApp {
 				let meta = format!("{:>9}   {}", entry.size_label(), entry.modified_label());
 				let resp =
 					self.paint_icon_row(ui, icon, &entry.name, Some(&meta), is_cur, is_marked, false);
-				if is_cur {
+				if is_cur && scroll {
 					resp.scroll_to_me(Some(Align::Center));
 				}
 				self.attach_entry_interactions(&resp, vis_idx, entry);
@@ -1454,6 +1469,7 @@ impl TorenYaziApp {
 	}
 
 	fn render_columns_view(&mut self, ui: &mut egui::Ui) {
+		let scroll = self.cursor_moved();
 		let avail = ui.available_size();
 		let gap = 8.0;
 		let parent_w = (avail.x * 0.20).max(120.0);
@@ -1511,7 +1527,7 @@ impl TorenYaziApp {
 								is_marked,
 								false,
 							);
-							if is_cur {
+							if is_cur && scroll {
 								resp.scroll_to_me(Some(Align::Center));
 							}
 							self.attach_entry_interactions(&resp, vis_idx, entry);
