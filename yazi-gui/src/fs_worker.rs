@@ -560,16 +560,16 @@ pub fn extract_archive(archive: &Path, dest_dir: &Path, stop: &AtomicBool) -> Re
 		c.args(["x", "-aou"]).arg(archive).arg(format!("-o{}", dest_dir.display()));
 		c
 	};
-	match finish(&mut cmd, stop) {
+	let mut done = finish(&mut cmd, stop);
+	if matches!(&done, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+		// bsdtar reads them all; k leaves the files that are there
+		done = finish(Command::new("bsdtar").arg("-xkf").arg(archive).arg("-C").arg(dest_dir), stop);
+	}
+	match done {
 		Ok(s) if s.success() => Ok(()),
-		Err(e) if e.kind() == io::ErrorKind::NotFound => {
-			match finish(Command::new("file-roller").arg("--extract-here").arg(archive), stop) {
-				Ok(s) if s.success() => Ok(()),
-				_ => Err("No program for this kind of archive is installed".to_string()),
-			}
-		}
 		Err(e) if stop.load(Relaxed) => Err(e.to_string()),
-		_ => Err("The archive is damaged, or needs a password".to_string()),
+		Err(_) => Err("No program for this kind of archive is installed".to_string()),
+		Ok(_) => Err("The archive is damaged, or needs a password".to_string()),
 	}
 }
 
@@ -608,7 +608,13 @@ pub fn compress_items(
 		c.arg(how).arg("-cf").arg(&out_path);
 		c
 	};
-	let done = finish(cmd.args(names).current_dir(dest_dir), stop);
+	let names: Vec<PathBuf> = names.collect();
+	let mut done = finish(cmd.args(&names).current_dir(dest_dir), stop);
+	if matches!(&done, Err(e) if e.kind() == io::ErrorKind::NotFound) && lower.ends_with(".zip") {
+		let mut bsd = Command::new("bsdtar");
+		bsd.args(["--format", "zip", "-cf"]).arg(&out_path);
+		done = finish(bsd.args(&names).current_dir(dest_dir), stop);
+	}
 	if matches!(&done, Ok(s) if s.success()) {
 		return Ok(());
 	}

@@ -45,7 +45,7 @@ A click with the middle button opens a folder in a new tab.
 
 ## Uses, where they are installed
 
-`gio` (trash, servers), `udisksctl` (drives), `ffmpegthumbnailer` and `pdftoppm` (pictures of videos and PDFs), `unzip`, `zip`, `tar` and `7z` (archives), `gvfs-smb` (Windows shares).
+`gio` (trash, servers), `udisksctl` (drives), `ffmpegthumbnailer` and `pdftoppm` (pictures of videos and PDFs), `tar`, `unzip`, `zip` and `7z`, or `bsdtar` for all of them (archives), `gvfs-smb` (Windows shares).
 
 ## Build
 
