@@ -3526,6 +3526,7 @@ dependencies = [
  "serde_json",
  "syntect",
  "tokio",
+ "ttf-parser",
 ]
 
 [[package]]

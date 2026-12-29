@@ -1,311 +1,132 @@
-use eframe::egui::{Color32, CornerRadius, Painter, Rect, Stroke, Vec2, pos2};
+//! Icons: Material Symbols, the set the desktop uses, and a folder and a page of our own.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IconKind {
-	Folder,
-	Symlink,
-	Image,
-	Video,
-	Audio,
-	Code,
-	Config,
-	Archive,
-	Document,
-	Executable,
-	GenericFile,
-	Home,
-	Desktop,
-	Downloads,
-	Pictures,
-	Music,
-	Videos,
-	Drive,
-	Trash,
+use std::path::Path;
+
+use eframe::egui::{Align2, Color32, CornerRadius, Painter, Rect, Vec2, pos2, vec2};
+
+use crate::fs_worker::FileEntry;
+use crate::theme::{self, Theme};
+
+pub const BACK: &str = "\u{e5c4}";
+pub const FORWARD: &str = "\u{e5c8}";
+pub const UP: &str = "\u{e5d8}";
+pub const REFRESH: &str = "\u{e5d5}";
+pub const SEARCH: &str = "\u{e8b6}";
+pub const CLOSE: &str = "\u{e5cd}";
+pub const ADD: &str = "\u{e145}";
+pub const GRID: &str = "\u{e9b0}";
+pub const LIST: &str = "\u{e8ef}";
+pub const COLUMNS: &str = "\u{e8ec}";
+pub const PREVIEW: &str = "\u{e8f4}";
+pub const CRUMB: &str = "\u{e5cc}";
+pub const SORT_UP: &str = "\u{e5d8}";
+pub const SORT_DOWN: &str = "\u{e5db}";
+pub const HOME: &str = "\u{e88a}";
+pub const FOLDER: &str = "\u{e2c7}";
+pub const TRASH: &str = "\u{e872}";
+pub const COMPUTER: &str = "\u{e30a}";
+pub const USB: &str = "\u{e1e0}";
+const DESKTOP: &str = "\u{e30c}";
+const DOWNLOADS: &str = "\u{f090}";
+const DOCUMENTS: &str = "\u{e873}";
+const PICTURE: &str = "\u{e3f4}";
+const VIDEO: &str = "\u{e02c}";
+const MUSIC: &str = "\u{e405}";
+const CODE: &str = "\u{e86f}";
+const CONFIG: &str = "\u{e8b8}";
+const ARCHIVE: &str = "\u{eb2c}";
+const TABLE: &str = "\u{e265}";
+const PROGRAM: &str = "\u{eb8e}";
+const LINK: &str = "\u{e157}";
+
+/// The icon of a folder in the side bar, by which of the person's folders it is.
+pub fn place(path: &Path) -> &'static str {
+	let is = |d: Option<std::path::PathBuf>| d.as_deref() == Some(path);
+	if is(dirs::home_dir()) {
+		HOME
+	} else if is(dirs::desktop_dir()) {
+		DESKTOP
+	} else if is(dirs::download_dir()) {
+		DOWNLOADS
+	} else if is(dirs::document_dir()) {
+		DOCUMENTS
+	} else if is(dirs::picture_dir()) {
+		PICTURE
+	} else if is(dirs::video_dir()) {
+		VIDEO
+	} else if is(dirs::audio_dir()) {
+		MUSIC
+	} else {
+		FOLDER
+	}
 }
 
-pub fn paint_icon(
-	painter: &Painter,
-	rect: Rect,
-	kind: IconKind,
-	accent: Color32,
-	ink_dim: Color32,
-) {
-	let c = rect.center();
-	let s = rect.width().min(rect.height());
+/// What is on the page of a file; None for a plain one.
+fn emblem(entry: &FileEntry) -> Option<&'static str> {
+	if entry.is_symlink {
+		return Some(LINK);
+	}
+	let ext = entry.path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+	Some(match ext.as_str() {
+		"png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "avif" | "heic" | "jxl" | "tif"
+		| "tiff" | "ico" | "xcf" | "psd" | "kra" => PICTURE,
+		"mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mpg" => VIDEO,
+		"mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" => MUSIC,
+		"rs" | "py" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "hpp" | "go"
+		| "qml" | "lua" | "html" | "css" | "java" | "rb" | "php" => CODE,
+		"json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "conf" | "desktop" => CONFIG,
+		"zip" | "tar" | "gz" | "tgz" | "xz" | "zst" | "bz2" | "7z" | "rar" | "iso" | "deb" | "xbps" => {
+			ARCHIVE
+		}
+		"xls" | "xlsx" | "ods" | "csv" | "tsv" => TABLE,
+		"pdf" | "doc" | "docx" | "odt" | "rtf" | "epub" | "md" | "txt" => DOCUMENTS,
+		"sh" | "bash" | "zsh" | "fish" | "appimage" => PROGRAM,
+		_ if entry.mode & 0o111 != 0 => PROGRAM,
+		_ => return None,
+	})
+}
 
-	match kind {
-		IconKind::Folder => {
-			let w = s * 0.86;
-			let h = s * 0.68;
-			let left = c.x - w * 0.5;
-			let top = c.y - h * 0.46;
-			// Folder tab
-			let tab = Rect::from_min_size(pos2(left, top), Vec2::new(w * 0.42, h * 0.22));
-			painter.rect_filled(tab, CornerRadius::same((s * 0.08) as u8), accent.gamma_multiply(0.85));
-			// Folder body
-			let body = Rect::from_min_size(pos2(left, top + h * 0.14), Vec2::new(w, h * 0.86));
-			painter.rect_filled(body, CornerRadius::same((s * 0.1) as u8), accent);
-			// Subtle top highlight
-			let hi = Rect::from_min_size(
-				pos2(left + 1.0, top + h * 0.16),
-				Vec2::new(w - 2.0, (h * 0.12).max(1.5)),
-			);
-			painter.rect_filled(hi, CornerRadius::ZERO, Color32::from_white_alpha(45));
-		}
-		IconKind::Home => {
-			let stroke = Stroke::new((s * 0.09).max(1.4), accent);
-			let roof = [
-				pos2(c.x - s * 0.36, c.y - s * 0.02),
-				pos2(c.x, c.y - s * 0.34),
-				pos2(c.x + s * 0.36, c.y - s * 0.02),
-			];
-			painter.line_segment([roof[0], roof[1]], stroke);
-			painter.line_segment([roof[1], roof[2]], stroke);
-			let base = Rect::from_min_max(
-				pos2(c.x - s * 0.24, c.y - s * 0.04),
-				pos2(c.x + s * 0.24, c.y + s * 0.32),
-			);
-			painter.rect_stroke(base, CornerRadius::same(2), stroke, eframe::egui::StrokeKind::Inside);
-		}
-		IconKind::Desktop => {
-			let stroke = Stroke::new((s * 0.08).max(1.3), accent);
-			let screen = Rect::from_center_size(pos2(c.x, c.y - s * 0.05), Vec2::new(s * 0.72, s * 0.50));
-			painter.rect_stroke(screen, CornerRadius::same(3), stroke, eframe::egui::StrokeKind::Inside);
-			painter.line_segment(
-				[pos2(c.x - s * 0.18, c.y + s * 0.30), pos2(c.x + s * 0.18, c.y + s * 0.30)],
-				stroke,
-			);
-		}
-		IconKind::Downloads => {
-			let stroke = Stroke::new((s * 0.09).max(1.4), accent);
-			painter.line_segment([pos2(c.x, c.y - s * 0.30), pos2(c.x, c.y + s * 0.14)], stroke);
-			painter
-				.line_segment([pos2(c.x - s * 0.18, c.y - s * 0.02), pos2(c.x, c.y + s * 0.16)], stroke);
-			painter
-				.line_segment([pos2(c.x + s * 0.18, c.y - s * 0.02), pos2(c.x, c.y + s * 0.16)], stroke);
-			painter.line_segment(
-				[pos2(c.x - s * 0.28, c.y + s * 0.30), pos2(c.x + s * 0.28, c.y + s * 0.30)],
-				stroke,
-			);
-		}
-		IconKind::Drive => {
-			let stroke = Stroke::new((s * 0.08).max(1.3), accent);
-			let box_r = Rect::from_center_size(c, Vec2::new(s * 0.72, s * 0.44));
-			painter.rect_stroke(box_r, CornerRadius::same(3), stroke, eframe::egui::StrokeKind::Inside);
-			painter.circle_filled(pos2(box_r.right() - s * 0.14, c.y), (s * 0.06).max(1.5), accent);
-		}
-		IconKind::Trash => {
-			let stroke = Stroke::new((s * 0.08).max(1.3), accent);
-			// Lid
-			painter.line_segment(
-				[pos2(c.x - s * 0.30, c.y - s * 0.22), pos2(c.x + s * 0.30, c.y - s * 0.22)],
-				stroke,
-			);
-			painter.line_segment(
-				[pos2(c.x - s * 0.12, c.y - s * 0.32), pos2(c.x + s * 0.12, c.y - s * 0.32)],
-				stroke,
-			);
-			// Bin
-			let bin = Rect::from_min_max(
-				pos2(c.x - s * 0.24, c.y - s * 0.18),
-				pos2(c.x + s * 0.24, c.y + s * 0.32),
-			);
-			painter.rect_stroke(bin, CornerRadius::same(2), stroke, eframe::egui::StrokeKind::Inside);
-			// Vertical ribs
-			painter.line_segment(
-				[pos2(c.x - s * 0.08, c.y - s * 0.08), pos2(c.x - s * 0.08, c.y + s * 0.22)],
-				stroke,
-			);
-			painter.line_segment(
-				[pos2(c.x + s * 0.08, c.y - s * 0.08), pos2(c.x + s * 0.08, c.y + s * 0.22)],
-				stroke,
-			);
-		}
-		_ => {
-			// Document page silhouette
-			let w = s * 0.66;
-			let h = s * 0.80;
-			let page = Rect::from_center_size(c, Vec2::new(w, h));
-			let fill = Color32::from_rgb(36, 40, 50);
-			let border = match kind {
-				IconKind::Image | IconKind::Pictures => Color32::from_rgb(179, 136, 255),
-				IconKind::Video | IconKind::Videos => Color32::from_rgb(244, 114, 182),
-				IconKind::Audio | IconKind::Music => Color32::from_rgb(78, 205, 196),
-				IconKind::Code => Color32::from_rgb(246, 185, 59),
-				IconKind::Config => Color32::from_rgb(96, 165, 250),
-				IconKind::Archive => Color32::from_rgb(235, 97, 85),
-				IconKind::Executable => Color32::from_rgb(72, 213, 151),
-				IconKind::Symlink => Color32::from_rgb(78, 205, 196),
-				_ => ink_dim,
-			};
-			painter.rect_filled(page, CornerRadius::same((s * 0.08) as u8), fill);
-			painter.rect_stroke(
-				page,
-				CornerRadius::same((s * 0.08) as u8),
-				Stroke::new((s * 0.05).max(1.0), border.gamma_multiply(0.85)),
-				eframe::egui::StrokeKind::Inside,
-			);
-			// Folded corner accent
-			let fold = s * 0.18;
-			let corner = Rect::from_min_size(pos2(page.right() - fold, page.top()), Vec2::splat(fold));
-			painter.rect_filled(corner, CornerRadius::ZERO, border.gamma_multiply(0.45));
+pub fn glyph(painter: &Painter, rect: Rect, icon: &str, color: Color32) {
+	painter.text(rect.center(), Align2::CENTER_CENTER, icon, theme::icon(rect.height()), color);
+}
 
-			// Inner emblem lines
-			let line_stroke = Stroke::new((s * 0.06).max(1.1), border);
-			match kind {
-				IconKind::Image | IconKind::Pictures => {
-					painter.circle_filled(pos2(c.x - w * 0.16, c.y - h * 0.10), (s * 0.07).max(1.5), border);
-					painter.line_segment(
-						[pos2(c.x - w * 0.28, c.y + h * 0.20), pos2(c.x - w * 0.04, c.y - h * 0.02)],
-						line_stroke,
-					);
-					painter.line_segment(
-						[pos2(c.x - w * 0.04, c.y - h * 0.02), pos2(c.x + w * 0.24, c.y + h * 0.20)],
-						line_stroke,
-					);
-				}
-				IconKind::Video | IconKind::Videos => {
-					let tri = vec![
-						pos2(c.x - w * 0.12, c.y - h * 0.14),
-						pos2(c.x + w * 0.20, c.y),
-						pos2(c.x - w * 0.12, c.y + h * 0.14),
-					];
-					painter.add(eframe::egui::Shape::convex_polygon(tri, border, Stroke::NONE));
-				}
-				_ => {
-					let lx1 = page.left() + w * 0.22;
-					let lx2 = page.right() - w * 0.22;
-					painter.line_segment([pos2(lx1, c.y - h * 0.04), pos2(lx2, c.y - h * 0.04)], line_stroke);
-					painter.line_segment(
-						[pos2(lx1, c.y + h * 0.14), pos2(lx2 - w * 0.14, c.y + h * 0.14)],
-						line_stroke,
-					);
-				}
+/// The icon of an entry, in a square.
+pub fn entry(painter: &Painter, rect: Rect, item: &FileEntry, theme: &Theme) {
+	if item.is_dir {
+		return folder(painter, rect, theme.accent, item.is_symlink.then_some(theme.on_accent));
+	}
+	let s = rect.height();
+	if s < 30.0 {
+		let icon = emblem(item).unwrap_or("\u{e66d}");
+		return glyph(painter, rect, icon, theme.dim);
+	}
+	let page = Rect::from_center_size(rect.center(), vec2(s * 0.74, s * 0.92));
+	painter.rect_filled(page, CornerRadius::same((s * 0.09) as u8), theme.hover);
+	match emblem(item) {
+		Some(icon) => {
+			glyph(painter, Rect::from_center_size(page.center(), Vec2::splat(s * 0.42)), icon, theme.dim)
+		}
+		None => {
+			for (row, w) in [(-0.12, 0.40), (0.02, 0.40), (0.16, 0.24)] {
+				let from = pos2(page.center().x - s * 0.20, page.center().y + s * row);
+				let line = Rect::from_min_size(from, vec2(s * w, s * 0.05));
+				painter.rect_filled(line, CornerRadius::same(2), theme.dim.gamma_multiply(0.6));
 			}
 		}
 	}
 }
 
-pub fn sidebar_icon(label: &str) -> IconKind {
-	match label {
-		"Home" => IconKind::Home,
-		"Desktop" => IconKind::Desktop,
-		"Downloads" => IconKind::Downloads,
-		"Pictures" => IconKind::Pictures,
-		"Videos" => IconKind::Videos,
-		"Music" => IconKind::Music,
-		"Root /" => IconKind::Drive,
-		"Trash" => IconKind::Trash,
-		_ => IconKind::Folder,
-	}
-}
-
-pub fn entry_icon(is_dir: bool, is_symlink: bool, mode: u32, path: &std::path::Path) -> IconKind {
-	if is_dir {
-		return IconKind::Folder;
-	}
-	if is_symlink {
-		return IconKind::Symlink;
-	}
-	let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-	match ext.as_str() {
-		"png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" => IconKind::Image,
-		"mp4" | "mkv" | "webm" | "mov" | "avi" => IconKind::Video,
-		"mp3" | "flac" | "wav" | "ogg" | "opus" => IconKind::Audio,
-		"rs" | "py" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "h" | "go" | "sh" => {
-			IconKind::Code
-		}
-		"json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "conf" => IconKind::Config,
-		"zip" | "tar" | "gz" | "xz" | "zst" | "7z" | "rar" => IconKind::Archive,
-		"pdf" | "doc" | "docx" | "epub" | "md" | "txt" => IconKind::Document,
-		_ if (mode & 0o111) != 0 => IconKind::Executable,
-		_ => IconKind::GenericFile,
-	}
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ToolbarIcon {
-	Grid,
-	List,
-	Columns,
-	Search,
-	Eye,
-}
-
-pub fn paint_toolbar_icon(painter: &Painter, rect: Rect, icon: ToolbarIcon, color: Color32) {
-	let c = rect.center();
-	let s = rect.width().min(rect.height()) * 0.72;
-	match icon {
-		ToolbarIcon::Grid => {
-			let cell = s * 0.42;
-			let gap = s * 0.16;
-			let start_x = c.x - cell - gap * 0.5;
-			let start_y = c.y - cell - gap * 0.5;
-			for r in 0..2 {
-				for col in 0..2 {
-					let box_r = Rect::from_min_size(
-						pos2(start_x + col as f32 * (cell + gap), start_y + r as f32 * (cell + gap)),
-						Vec2::splat(cell),
-					);
-					painter.rect_filled(box_r, CornerRadius::same(1), color);
-				}
-			}
-		}
-		ToolbarIcon::List => {
-			let left = c.x - s * 0.48;
-			let right = c.x + s * 0.48;
-			let stroke = Stroke::new((s * 0.13).max(1.5), color);
-			for row in [-0.30_f32, 0.0, 0.30] {
-				let y = c.y + s * row;
-				painter.circle_filled(pos2(left + s * 0.08, y), (s * 0.08).max(1.2), color);
-				painter.line_segment([pos2(left + s * 0.24, y), pos2(right, y)], stroke);
-			}
-		}
-		ToolbarIcon::Columns => {
-			let col_w = s * 0.25;
-			let gap = s * 0.12;
-			let total_w = col_w * 3.0 + gap * 2.0;
-			let start_x = c.x - total_w * 0.5;
-			let h = s * 0.78;
-			let top = c.y - h * 0.5;
-			for i in 0..3 {
-				let col_r =
-					Rect::from_min_size(pos2(start_x + i as f32 * (col_w + gap), top), Vec2::new(col_w, h));
-				painter.rect_filled(col_r, CornerRadius::same(1), color);
-			}
-		}
-		ToolbarIcon::Search => {
-			let r = s * 0.34;
-			let center = pos2(c.x - s * 0.08, c.y - s * 0.08);
-			let stroke = Stroke::new((s * 0.13).max(1.5), color);
-			painter.circle_stroke(center, r, stroke);
-			let handle_start = pos2(center.x + r * 0.72, center.y + r * 0.72);
-			let handle_end = pos2(c.x + s * 0.44, c.y + s * 0.44);
-			painter.line_segment([handle_start, handle_end], stroke);
-		}
-		ToolbarIcon::Eye => {
-			let stroke = Stroke::new((s * 0.12).max(1.4), color);
-			let w = s * 0.48;
-			let h = s * 0.30;
-			let pts_top = [
-				pos2(c.x - w, c.y),
-				pos2(c.x - w * 0.45, c.y - h),
-				pos2(c.x + w * 0.45, c.y - h),
-				pos2(c.x + w, c.y),
-			];
-			let pts_bot = [
-				pos2(c.x - w, c.y),
-				pos2(c.x - w * 0.45, c.y + h),
-				pos2(c.x + w * 0.45, c.y + h),
-				pos2(c.x + w, c.y),
-			];
-			for win in pts_top.windows(2) {
-				painter.line_segment([win[0], win[1]], stroke);
-			}
-			for win in pts_bot.windows(2) {
-				painter.line_segment([win[0], win[1]], stroke);
-			}
-			painter.circle_filled(c, (s * 0.15).max(2.0), color);
-		}
+fn folder(painter: &Painter, rect: Rect, color: Color32, link: Option<Color32>) {
+	let s = rect.height();
+	let r = CornerRadius::same((s * 0.10).max(2.0) as u8);
+	let body = Rect::from_center_size(rect.center() + vec2(0.0, s * 0.06), vec2(s * 0.92, s * 0.66));
+	let back =
+		Rect::from_min_size(pos2(body.left(), body.top() - s * 0.10), vec2(s * 0.42, s * 0.40));
+	painter.rect_filled(back, r, color.gamma_multiply(0.62));
+	let lid = Rect::from_min_max(body.min, pos2(body.right(), body.top() + s * 0.30));
+	painter.rect_filled(lid, r, color.gamma_multiply(0.62));
+	painter.rect_filled(Rect::from_min_max(body.min + vec2(0.0, s * 0.09), body.max), r, color);
+	if let Some(ink) = link {
+		glyph(painter, Rect::from_center_size(body.center(), Vec2::splat(s * 0.34)), LINK, ink);
 	}
 }

@@ -1,0 +1,500 @@
+//! Uses the window as a person does, with keys and the mouse, but without a screen.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use eframe::egui::{
+	Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2,
+};
+
+use crate::app::{ModalKind, TorenYaziApp, ViewMode, name_of};
+use crate::fs_worker::{SortBy, trash_files_dir};
+
+struct Person {
+	ctx: Context,
+	app: TorenYaziApp,
+	dir: PathBuf,
+	time: f64,
+	/// When the window wants to be drawn again if nothing happens.
+	next_frame: Duration,
+	/// All text on the screen, and where it is.
+	seen: Vec<(String, Rect)>,
+	size: eframe::egui::Vec2,
+}
+
+const NONE: Modifiers = Modifiers::NONE;
+const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+
+impl Person {
+	/// Opens a folder of its own with: Docs/, Work/inner.txt, a.txt, b.txt, c.txt, .secret
+	fn new(name: &str) -> Self {
+		let dir = std::env::temp_dir().join(format!("toren_files_{name}_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(dir.join("Docs")).unwrap();
+		fs::create_dir_all(dir.join("Work")).unwrap();
+		fs::write(dir.join("Work/inner.txt"), "inner").unwrap();
+		for (file, text) in [("a.txt", "a"), ("b.txt", "bbbb"), ("c.txt", "cc"), (".secret", "s")] {
+			fs::write(dir.join(file), text).unwrap();
+		}
+		let ctx = Context::default();
+		let app = TorenYaziApp::new(&ctx, dir.clone());
+		let mut me = Self {
+			ctx,
+			app,
+			dir,
+			time: 0.0,
+			next_frame: Duration::ZERO,
+			seen: Vec::new(),
+			size: vec2(1200.0, 760.0),
+		};
+		me.wait();
+		me
+	}
+
+	fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) {
+		self.time += 0.02;
+		let input = RawInput {
+			screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+			time: Some(self.time),
+			modifiers,
+			events,
+			focused: true,
+			..Default::default()
+		};
+		let app = &mut self.app;
+		let out = self.ctx.run(input, |ctx| app.frame(ctx));
+		self.next_frame = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
+		self.seen.clear();
+		for shape in out.shapes {
+			look(&shape.shape, &mut self.seen);
+		}
+	}
+
+	/// Until the folder and what is in it has been read.
+	fn wait(&mut self) {
+		for _ in 0..6 {
+			std::thread::sleep(Duration::from_millis(12));
+			self.frame(vec![], NONE);
+		}
+	}
+
+	fn key(&mut self, key: Key, modifiers: Modifiers) {
+		for pressed in [true, false] {
+			let event = Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+			self.frame(vec![event], modifiers);
+		}
+		self.wait();
+	}
+
+	fn write(&mut self, text: &str) {
+		self.frame(vec![Event::Text(text.into())], NONE);
+		self.frame(vec![], NONE);
+	}
+
+	fn find(&self, text: &str) -> Pos2 {
+		// the last is the one on top
+		let hit = self.seen.iter().rev().find(|(t, _)| t == text);
+		let all = || self.seen.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(" | ");
+		hit.unwrap_or_else(|| panic!("“{text}” is not on the screen: {}", all())).1.center()
+	}
+
+	fn sees(&self, text: &str) -> bool {
+		self.seen.iter().any(|(t, _)| t.contains(text))
+	}
+
+	fn press(&mut self, pos: Pos2, button: PointerButton, pressed: bool, modifiers: Modifiers) {
+		self.frame(vec![Event::PointerButton { pos, button, pressed, modifiers }], modifiers);
+	}
+
+	fn click_at(&mut self, pos: Pos2, button: PointerButton, modifiers: Modifiers) {
+		self.time += 1.0; // not the second half of a double click
+		self.frame(vec![Event::PointerMoved(pos)], modifiers);
+		self.press(pos, button, true, modifiers);
+		self.press(pos, button, false, modifiers);
+		self.wait();
+	}
+
+	fn click(&mut self, text: &str) {
+		self.click_at(self.find(text), PointerButton::Primary, NONE);
+	}
+
+	fn double_click(&mut self, text: &str) {
+		let pos = self.find(text);
+		self.time += 1.0;
+		self.frame(vec![Event::PointerMoved(pos)], NONE);
+		for _ in 0..2 {
+			self.press(pos, PointerButton::Primary, true, NONE);
+			self.press(pos, PointerButton::Primary, false, NONE);
+		}
+		self.wait();
+	}
+
+	fn menu(&mut self, of: &str, choose: &str) {
+		self.click_at(self.find(of), PointerButton::Secondary, NONE);
+		self.click(choose);
+	}
+
+	fn drag(&mut self, from: Pos2, to: Pos2) {
+		self.time += 1.0;
+		self.frame(vec![Event::PointerMoved(from)], NONE);
+		self.press(from, PointerButton::Primary, true, NONE);
+		for step in 1..=5 {
+			let at = from + (to - from) * (step as f32 / 5.0);
+			self.frame(vec![Event::PointerMoved(at)], NONE);
+		}
+		self.press(to, PointerButton::Primary, false, NONE);
+		self.wait();
+	}
+
+	fn has(&self, file: &str) -> bool {
+		self.dir.join(file).exists()
+	}
+
+	fn chosen(&self) -> String {
+		let paths = self.app.target_paths();
+		paths.iter().map(|p| name_of(p)).collect::<Vec<_>>().join(" ")
+	}
+
+	fn here(&self) -> &Path {
+		&self.app.tab().cwd
+	}
+
+	fn done(self) {
+		fs::remove_dir_all(&self.dir).unwrap();
+	}
+}
+
+fn look(shape: &eframe::egui::Shape, seen: &mut Vec<(String, Rect)>) {
+	match shape {
+		eframe::egui::Shape::Text(t) => {
+			let words = t.galley.text().to_string();
+			seen.push((words, t.galley.rect.translate(t.pos.to_vec2())));
+		}
+		eframe::egui::Shape::Vec(all) => all.iter().for_each(|s| look(s, seen)),
+		_ => {}
+	}
+}
+
+/// Places a name in the folder itself, not in the side bar or the path.
+fn in_folder(me: &Person, name: &str) -> Pos2 {
+	let found = me.seen.iter().find(|(t, r)| t == name && r.left() > 196.0 && r.top() > 50.0);
+	found.unwrap_or_else(|| panic!("“{name}” is not in the folder")).1.center()
+}
+
+#[test]
+fn folders_open_and_lead_back() {
+	let mut me = Person::new("walk");
+	assert_eq!(me.chosen(), "Docs");
+	me.double_click("Work");
+	assert!(me.here().ends_with("Work") && me.sees("inner.txt"));
+	me.key(Key::Backspace, NONE);
+	assert_eq!(me.here(), me.dir);
+	assert_eq!(me.chosen(), "Work", "the folder one came from is the current one");
+	me.click("\u{e5c4}"); // back
+	assert!(me.here().ends_with("Work"));
+	me.click("\u{e5c8}"); // forward
+	assert_eq!(me.here(), me.dir);
+	me.click("\u{e5d8}"); // up
+	assert_eq!(Some(me.here()), me.dir.parent());
+	me.key(Key::ArrowLeft, Modifiers::ALT);
+	assert_eq!(me.here(), me.dir);
+	// a part of the path
+	me.double_click("Work");
+	me.click(&name_of(&me.dir.clone()));
+	assert_eq!(me.here(), me.dir);
+	// typed
+	me.key(Key::L, CTRL);
+	me.key(Key::A, CTRL);
+	me.write(me.dir.join("Docs").to_str().unwrap().to_string().as_str());
+	me.key(Key::Enter, NONE);
+	assert!(me.here().ends_with("Docs"), "{:?}", me.here());
+	assert!(me.sees("This folder is empty"));
+	me.done();
+}
+
+#[test]
+fn the_views_and_what_they_show() {
+	let mut me = Person::new("views");
+	for (icon, view) in [("\u{e8ef}", ViewMode::List), ("\u{e8ec}", ViewMode::Columns)] {
+		me.click(icon);
+		assert_eq!(me.app.settings.view, view);
+		assert!(me.sees("a.txt") && me.sees("4 B"));
+	}
+	assert!(me.sees("Empty"), "columns show what is in the current folder");
+	me.key(Key::J, NONE);
+	assert!(me.sees("inner.txt"));
+	me.click("\u{e9b0}");
+	assert_eq!(me.app.settings.view, ViewMode::Grid);
+	me.key(Key::F3, NONE);
+	me.click("b.txt");
+	assert!(me.app.settings.preview && me.sees("bbbb"), "the text of the file");
+	me.click("\u{e8f4}");
+	assert!(!me.app.settings.preview && !me.sees("bbbb"));
+
+	assert!(!me.sees(".secret"));
+	me.key(Key::Period, NONE);
+	assert!(me.sees(".secret"));
+	me.key(Key::H, CTRL);
+	assert!(!me.sees(".secret"));
+
+	me.click("\u{e8ef}");
+	me.click("Size");
+	assert_eq!((me.app.settings.sort, me.app.settings.reverse), (SortBy::Size, false));
+	let order = |me: &Person| {
+		me.app
+			.tab()
+			.entries
+			.iter()
+			.filter(|e| !e.is_dir)
+			.map(|e| e.name[..1].to_string())
+			.collect::<String>()
+	};
+	assert_eq!(order(&me), "acb");
+	me.click("Size");
+	assert_eq!(order(&me), "bca");
+	me.click("Changed");
+	assert_eq!(me.app.settings.sort, SortBy::Modified);
+	me.click("Name");
+	assert_eq!(order(&me), "abc");
+	me.done();
+}
+
+#[test]
+fn the_search_and_refresh() {
+	let mut me = Person::new("search");
+	me.key(Key::Slash, NONE);
+	me.write("b.t");
+	assert!(me.sees("b.txt") && !me.sees("a.txt"));
+	me.write("zzz");
+	assert!(me.sees("Nothing here is called “b.tzzz”"));
+	me.key(Key::Escape, NONE);
+	assert!(me.sees("a.txt"));
+	fs::write(me.dir.join("late.txt"), "").unwrap();
+	me.click("\u{e5d5}");
+	assert!(me.sees("late.txt"));
+	fs::write(me.dir.join("later.txt"), "").unwrap();
+	std::thread::sleep(Duration::from_millis(2100));
+	me.wait();
+	assert!(me.sees("later.txt"), "a new file shows by itself");
+	me.done();
+}
+
+#[test]
+fn tabs() {
+	let mut me = Person::new("tabs");
+	me.key(Key::T, CTRL);
+	assert_eq!((me.app.tabs.len(), me.app.active_tab), (2, 1));
+	me.double_click("Work");
+	me.key(Key::Tab, CTRL);
+	assert_eq!(me.here(), me.dir);
+	me.click("Work"); // the tab, which is drawn before the folder of that name
+	me.click("\u{e145}");
+	assert_eq!(me.app.tabs.len(), 3);
+	me.click("\u{e5cd}");
+	assert_eq!(me.app.tabs.len(), 2);
+	me.key(Key::W, CTRL);
+	me.key(Key::W, CTRL);
+	assert_eq!(me.app.tabs.len(), 1, "the last one stays");
+	me.done();
+}
+
+#[test]
+fn choosing_with_the_mouse_and_the_keys() {
+	let mut me = Person::new("choose");
+	me.click("a.txt");
+	assert_eq!(me.chosen(), "a.txt");
+	me.click_at(me.find("c.txt"), PointerButton::Primary, CTRL);
+	assert_eq!(me.chosen(), "a.txt c.txt");
+	assert!(me.sees("2 selected, 3 B"));
+	me.click_at(me.find("b.txt"), PointerButton::Primary, NONE);
+	me.click_at(me.find("c.txt"), PointerButton::Primary, Modifiers::SHIFT);
+	assert_eq!(me.chosen(), "b.txt c.txt");
+	me.click_at(pos2(900.0, 600.0), PointerButton::Primary, NONE);
+	assert!(me.app.tab().selected.is_empty(), "a click beside them lets go");
+	me.key(Key::A, CTRL);
+	assert_eq!(me.chosen(), "Docs Work a.txt b.txt c.txt");
+	me.key(Key::Escape, NONE);
+	me.key(Key::G, NONE);
+	assert_eq!(me.chosen(), "Docs");
+	me.key(Key::ArrowRight, NONE);
+	me.key(Key::Space, NONE);
+	assert_eq!(me.chosen(), "Work");
+	me.key(Key::G, Modifiers::SHIFT);
+	me.key(Key::Space, NONE);
+	assert_eq!(me.chosen(), "Work c.txt");
+	// what is chosen here is not chosen in the next folder
+	me.double_click("Docs");
+	assert_eq!(me.chosen(), "");
+	me.done();
+}
+
+#[test]
+fn copy_cut_and_paste() {
+	let mut me = Person::new("paste");
+	me.click("a.txt");
+	me.frame(vec![Event::Copy], CTRL);
+	me.double_click("Docs");
+	me.frame(vec![Event::Paste(String::new())], CTRL);
+	me.wait();
+	assert!(me.has("a.txt") && me.has("Docs/a.txt"));
+	me.key(Key::Backspace, NONE);
+	me.click("b.txt");
+	me.key(Key::X, NONE);
+	assert!(me.sees("Cut “b.txt”"));
+	me.double_click("Docs");
+	me.key(Key::P, NONE);
+	assert!(!me.has("b.txt") && me.has("Docs/b.txt"));
+	// and with the menus
+	me.key(Key::Backspace, NONE);
+	me.menu("c.txt", "Copy");
+	me.click_at(pos2(900.0, 600.0), PointerButton::Secondary, NONE);
+	me.click("Paste “c.txt”");
+	assert_eq!(fs::read_dir(&me.dir).unwrap().count(), 6, "a copy beside it");
+	me.menu("c.txt", "Cut");
+	assert!(me.app.clipboard.as_ref().unwrap().cut);
+	me.done();
+}
+
+#[test]
+fn new_things_and_new_names() {
+	let mut me = Person::new("names");
+	me.key(Key::A, Modifiers::SHIFT);
+	me.write("Fresh");
+	me.key(Key::Enter, NONE);
+	assert!(me.dir.join("Fresh").is_dir());
+	assert_eq!(me.chosen(), "Fresh");
+	me.key(Key::A, NONE);
+	me.write("new.txt");
+	me.click("Create");
+	assert!(me.dir.join("new.txt").is_file());
+	// a name that is taken changes nothing and asks again
+	me.key(Key::A, NONE);
+	me.write("b.txt");
+	me.key(Key::Enter, NONE);
+	assert!(me.sees("“b.txt” is already there") && me.app.modal.is_some());
+	assert_eq!(fs::read_to_string(me.dir.join("b.txt")).unwrap(), "bbbb");
+	me.key(Key::Escape, NONE);
+	assert!(me.app.modal.is_none());
+
+	me.click("a.txt");
+	me.key(Key::F2, NONE);
+	me.write("first"); // only the name before the ending is chosen
+	me.key(Key::Enter, NONE);
+	assert!(me.has("first.txt") && !me.has("a.txt"));
+	me.menu("first.txt", "Rename");
+	me.click("Cancel");
+	assert!(me.app.modal.is_none() && me.has("first.txt"));
+	me.menu("first.txt", "New folder");
+	me.write("x/y");
+	me.key(Key::Enter, NONE);
+	assert!(me.dir.join("x/y").is_dir());
+	me.click_at(pos2(900.0, 600.0), PointerButton::Secondary, NONE);
+	me.click("New file");
+	assert!(matches!(me.app.modal, Some(ModalKind::NewEntry { is_dir: false, .. })));
+	me.done();
+}
+
+#[test]
+fn dragging() {
+	let mut me = Person::new("drag");
+	me.drag(in_folder(&me, "a.txt"), in_folder(&me, "Docs"));
+	assert!(me.has("Docs/a.txt") && !me.has("a.txt"));
+	// several at once
+	me.click("b.txt");
+	me.click_at(me.find("c.txt"), PointerButton::Primary, CTRL);
+	me.drag(in_folder(&me, "c.txt"), in_folder(&me, "Work"));
+	assert!(me.has("Work/b.txt") && me.has("Work/c.txt") && !me.has("b.txt"));
+	// a folder to the side bar is pinned, and a file on it moves there
+	me.app.bookmarks.clear();
+	me.wait();
+	me.drag(in_folder(&me, "Docs"), pos2(100.0, 600.0));
+	assert_eq!(me.app.bookmarks, [me.dir.join("Docs")]);
+	assert!(me.has("Docs"));
+	me.double_click("Work");
+	let side = me.seen.iter().find(|(t, r)| t == "Docs" && r.left() < 196.0).unwrap().1.center();
+	me.drag(in_folder(&me, "inner.txt"), side);
+	assert!(me.has("Docs/inner.txt"));
+	me.click_at(side, PointerButton::Primary, NONE);
+	assert!(me.here().ends_with("Docs"));
+	me.click_at(side, PointerButton::Secondary, NONE);
+	me.click("Unpin from the side bar");
+	assert!(me.app.bookmarks.is_empty());
+	me.done();
+}
+
+#[test]
+fn the_trash_asks_first() {
+	let mut me = Person::new("trash");
+	me.click("a.txt");
+	me.key(Key::Delete, NONE);
+	assert!(me.sees("Move “a.txt” to the trash?"));
+	me.click("Don't ask again");
+	assert!(me.app.settings.dont_ask_trash);
+	me.click("Cancel");
+	assert!(me.has("a.txt"));
+	me.app.settings.dont_ask_trash = false;
+	me.menu("b.txt", "Move to the trash");
+	assert!(me.sees("Move “b.txt” to the trash?"));
+	me.key(Key::Escape, NONE);
+	assert!(me.has("b.txt"));
+	// the trash itself: only looked at, nothing in it is touched
+	me.click_at(me.find("Trash"), PointerButton::Secondary, NONE);
+	me.click("Empty the trash");
+	assert!(me.sees("Empty the trash?"));
+	me.click("Cancel");
+	me.click("Trash");
+	assert_eq!(me.here(), trash_files_dir());
+	me.done();
+}
+
+#[test]
+fn archives_and_properties() {
+	let mut me = Person::new("zip");
+	me.menu("Work", "Compress…");
+	me.click("tar.xz");
+	me.key(Key::Enter, NONE);
+	assert!(me.has("Work.tar.xz"), "{:?}", me.app.message());
+	fs::remove_dir_all(me.dir.join("Work")).unwrap();
+	me.key(Key::F5, NONE);
+	me.menu("Work.tar.xz", "Extract here");
+	assert!(me.has("Work/inner.txt"));
+	me.menu("b.txt", "Properties");
+	assert!(me.sees("4 B") && me.sees("Permissions") && me.sees("-rw"));
+	me.click("Close");
+	assert!(me.app.modal.is_none());
+	me.menu("Work", "Properties");
+	me.wait();
+	assert!(me.sees("5 B"), "a folder is added up");
+	me.key(Key::Escape, NONE);
+	me.menu("Work", "Open in a new tab");
+	assert!(me.app.tabs.len() == 2 && me.here().ends_with("Work"));
+	me.done();
+}
+
+#[test]
+fn a_still_window_does_not_draw_for_ever() {
+	let mut me = Person::new("still");
+	for _ in 0..30 {
+		me.wait();
+	}
+	// only the look at the folder every two seconds
+	assert!(me.next_frame > Duration::from_millis(500), "draws again after {:?}", me.next_frame);
+	me.done();
+}
+
+#[test]
+fn every_view_fits_a_small_window() {
+	let mut me = Person::new("small");
+	me.app.settings.preview = true;
+	for size in [vec2(420.0, 320.0), vec2(300.0, 200.0), vec2(640.0, 360.0), vec2(900.0, 500.0)] {
+		me.size = size;
+		for view in [ViewMode::Grid, ViewMode::List, ViewMode::Columns] {
+			me.app.settings.view = view;
+			me.wait();
+			let name = me.seen.iter().find(|(t, _)| t == "Docs").expect("the first folder is there");
+			assert!(name.1.right() <= size.x, "{view:?} runs out of a window of {size}");
+		}
+	}
+	me.done();
+}

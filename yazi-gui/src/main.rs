@@ -1,8 +1,14 @@
 mod app;
+mod dialogs;
 mod fs_worker;
 mod icons;
 mod preview;
+mod settings;
 mod theme;
+mod thumbs;
+#[cfg(test)]
+mod use_test;
+mod view;
 
 use std::path::PathBuf;
 
@@ -30,7 +36,7 @@ fn main() -> eframe::Result<()> {
 			.with_title("Toren Files")
 			.with_app_id("org.toren.yazi")
 			.with_inner_size([1180.0, 740.0])
-			.with_min_inner_size([720.0, 460.0]),
+			.with_min_inner_size([420.0, 320.0]),
 		// With vsync on, a hidden window waits inside a draw for a frame that the
 		// desktop sends only to visible ones. Until then it answers nothing, and the
 		// desktop reports it as not responding. `update` keeps the frame rate down.
@@ -41,6 +47,6 @@ fn main() -> eframe::Result<()> {
 	eframe::run_native(
 		"Toren Files",
 		options,
-		Box::new(move |cc| Ok(Box::new(app::TorenYaziApp::new(cc, start_dir)))),
+		Box::new(move |cc| Ok(Box::new(app::TorenYaziApp::new(&cc.egui_ctx, start_dir)))),
 	)
 }

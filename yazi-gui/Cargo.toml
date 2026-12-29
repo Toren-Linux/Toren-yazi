@@ -18,6 +18,7 @@ dirs       = "7.0.0"
 eframe     = { version = "0.31", default-features = false, features = [ "default_fonts", "glow", "wayland", "x11" ] }
 image      = { version = "0.25.10", default-features = false, features = [ "bmp", "gif", "ico", "jpeg", "png", "tga", "webp" ] }
 serde_json = "1.0.157"
+ttf-parser = "0.25.1"
 syntect    = { version = "5.3.0", default-features = false, features = [ "default-syntaxes", "default-themes", "parsing", "plist-load", "regex-onig" ] }
 tokio      = { version = "1.55.0", features = [ "rt-multi-thread" ] }
 

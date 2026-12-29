@@ -1,132 +1,166 @@
-use std::fs;
-use std::path::PathBuf;
+//! Toren's colours, fonts and corners, read from the files the desktop writes.
 
-use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke, Vec2, Visuals};
+use std::fs;
+
+use eframe::egui::{
+	self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke,
+	Visuals, vec2,
+};
 
 #[derive(Clone, Debug)]
-pub struct TorenPalette {
+pub struct Theme {
 	pub paper: Color32,
 	pub surface: Color32,
-	pub surface_alt: Color32,
-	pub surface_hover: Color32,
+	pub raised: Color32,
+	pub hover: Color32,
 	pub line: Color32,
 	pub ink: Color32,
-	pub ink_dim: Color32,
+	pub dim: Color32,
 	pub accent: Color32,
 	pub on_accent: Color32,
 	pub danger: Color32,
-	pub warning: Color32,
+	pub on_danger: Color32,
+	pub dark: bool,
+	pub round: u8,
 }
 
-impl Default for TorenPalette {
-	fn default() -> Self {
+fn hex(s: &str) -> Option<Color32> {
+	let n = u32::from_str_radix(s.trim().strip_prefix('#').filter(|h| h.len() == 6)?, 16).ok()?;
+	Some(Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8))
+}
+
+pub fn strong(size: f32) -> FontId {
+	FontId::new(size, FontFamily::Name("strong".into()))
+}
+
+pub fn icon(size: f32) -> FontId {
+	FontId::new(size, FontFamily::Name("icons".into()))
+}
+
+pub fn text(size: f32) -> FontId {
+	FontId::proportional(size)
+}
+
+impl Theme {
+	pub fn read() -> Self {
+		let colours =
+			dirs::cache_dir().and_then(|d| fs::read_to_string(d.join("toren/colors.json")).ok());
+		let colours: serde_json::Value =
+			colours.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+		let get = |name: &str, or: u32| {
+			let own = colours[name].as_str().and_then(hex);
+			own.unwrap_or(Color32::from_rgb((or >> 16) as u8, (or >> 8) as u8, or as u8))
+		};
+		let paper = get("background", 0x0c0d10);
+		let light = 0.3 * paper.r() as f32 + 0.6 * paper.g() as f32 + 0.1 * paper.b() as f32;
+		// The file Settings writes for rounded corners; outside Toren there is none
+		let corners =
+			dirs::config_dir().and_then(|d| fs::read_to_string(d.join("gtk-4.0/toren-corners.css")).ok());
 		Self {
-			paper: Color32::from_rgb(12, 13, 16),
-			surface: Color32::from_rgb(19, 21, 26),
-			surface_alt: Color32::from_rgb(27, 30, 37),
-			surface_hover: Color32::from_rgb(35, 39, 49),
-			line: Color32::from_rgb(40, 44, 54),
-			ink: Color32::from_rgb(236, 238, 244),
-			ink_dim: Color32::from_rgb(140, 146, 160),
-			accent: Color32::from_rgb(130, 180, 255),
-			on_accent: Color32::from_rgb(14, 16, 22),
-			danger: Color32::from_rgb(235, 77, 75),
-			warning: Color32::from_rgb(246, 185, 59),
+			paper,
+			surface: get("surface_container", 0x13151a),
+			raised: get("surface_container_high", 0x1b1e25),
+			hover: get("surface_container_highest", 0x232731),
+			line: get("outline_variant", 0x282c36),
+			ink: get("on_surface", 0xeceef4),
+			dim: get("on_surface_variant", 0x8c92a0),
+			accent: get("primary", 0x82b4ff),
+			on_accent: get("on_primary", 0x0e1016),
+			danger: get("error", 0xffb4ab),
+			on_danger: get("on_error", 0x690005),
+			dark: light < 128.0,
+			round: if corners.is_some_and(|c| c.contains("sharp-gtk")) { 0 } else { 8 },
 		}
 	}
-}
 
-impl TorenPalette {
-	pub fn from_toren_cache() -> Self {
-		let mut pal = Self::default();
-		let Some(cache) = dirs::cache_dir() else {
-			return pal;
-		};
-		let path: PathBuf = cache.join("toren").join("colors.json");
-		let Ok(raw) = fs::read_to_string(path) else {
-			return pal;
-		};
-		let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
-			return pal;
-		};
-		if let Some(c) = json.get("primary").and_then(|v| v.as_str()).and_then(parse_hex) {
-			pal.accent = c;
-		}
-		if let Some(c) = json.get("on_primary").and_then(|v| v.as_str()).and_then(parse_hex) {
-			pal.on_accent = c;
-		}
-		if let Some(c) = json.get("background").and_then(|v| v.as_str()).and_then(parse_hex) {
-			pal.paper = c;
-		}
-		if let Some(c) = json.get("surface_container").and_then(|v| v.as_str()).and_then(parse_hex) {
-			pal.surface = c;
-		}
-		if let Some(c) = json.get("surface_container_high").and_then(|v| v.as_str()).and_then(parse_hex)
-		{
-			pal.surface_alt = c;
-		}
-		pal
+	pub fn corner(&self) -> CornerRadius {
+		CornerRadius::same(self.round)
+	}
+
+	/// Behind the current entry, and behind the selected ones.
+	pub fn chosen(&self) -> Color32 {
+		self.accent.gamma_multiply(if self.dark { 0.20 } else { 0.26 })
 	}
 
 	pub fn apply(&self, ctx: &egui::Context) {
-		let mut visuals = Visuals::dark();
-		let radius_sm = CornerRadius::same(6);
-		let radius_md = CornerRadius::same(8);
-
-		visuals.panel_fill = self.paper;
-		visuals.window_fill = self.surface;
-		visuals.extreme_bg_color = Color32::from_rgb(10, 11, 14);
-		visuals.faint_bg_color = self.surface;
-		visuals.selection.bg_fill = self.accent.gamma_multiply(0.24);
-		visuals.selection.stroke = Stroke::new(1.0_f32, self.accent);
-
-		visuals.widgets.noninteractive.bg_fill = self.surface;
-		visuals.widgets.noninteractive.weak_bg_fill = self.surface;
-		visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.line);
-		visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, self.ink);
-		visuals.widgets.noninteractive.corner_radius = radius_sm;
-
-		visuals.widgets.inactive.bg_fill = self.surface_alt;
-		visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-		visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, self.line);
-		visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, self.ink);
-		visuals.widgets.inactive.corner_radius = radius_sm;
-
-		visuals.widgets.hovered.bg_fill = self.surface_hover;
-		visuals.widgets.hovered.weak_bg_fill = self.surface_hover;
-		visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, self.accent.gamma_multiply(0.7));
-		visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, self.ink);
-		visuals.widgets.hovered.corner_radius = radius_sm;
-
-		visuals.widgets.active.bg_fill = self.accent;
-		visuals.widgets.active.weak_bg_fill = self.accent;
-		visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, self.accent);
-		visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, self.on_accent);
-		visuals.widgets.active.corner_radius = radius_sm;
-
-		visuals.window_corner_radius = radius_md;
-		visuals.window_stroke = Stroke::new(1.0_f32, self.line);
-		visuals.menu_corner_radius = radius_sm;
-		ctx.set_visuals(visuals);
-
-		let mut style = (*ctx.style()).clone();
-		style.spacing.item_spacing = Vec2::new(8.0, 4.0);
-		style.spacing.button_padding = Vec2::new(10.0, 5.0);
-		style.spacing.window_margin = Margin::same(14);
-		style.spacing.scroll.bar_width = 6.0;
-		style.spacing.scroll.handle_min_length = 28.0;
-		style.spacing.scroll.bar_inner_margin = 2.0;
-		ctx.set_style(style);
+		let mut v = if self.dark { Visuals::dark() } else { Visuals::light() };
+		let r = self.corner();
+		v.panel_fill = self.paper;
+		v.window_fill = self.surface;
+		v.extreme_bg_color = self.paper;
+		v.faint_bg_color = self.surface;
+		v.window_corner_radius = r;
+		v.menu_corner_radius = r;
+		v.window_stroke = Stroke::new(1.0_f32, self.line);
+		v.selection.bg_fill = self.accent.gamma_multiply(0.35);
+		v.selection.stroke = Stroke::new(1.0_f32, self.accent);
+		let w = &mut v.widgets;
+		for (state, fill, ink) in [
+			(&mut w.noninteractive, self.surface, self.ink),
+			(&mut w.inactive, self.raised, self.ink),
+			(&mut w.hovered, self.hover, self.ink),
+			(&mut w.active, self.hover, self.accent),
+			(&mut w.open, self.raised, self.ink),
+		] {
+			state.bg_fill = fill;
+			state.weak_bg_fill = fill;
+			state.bg_stroke = Stroke::NONE;
+			state.fg_stroke = Stroke::new(1.0_f32, ink);
+			state.corner_radius = r;
+			state.expansion = 0.0;
+		}
+		v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.line);
+		ctx.set_visuals(v);
+		ctx.style_mut(|s| {
+			s.spacing.item_spacing = vec2(8.0, 6.0);
+			s.spacing.button_padding = vec2(10.0, 5.0);
+			s.spacing.menu_margin = Margin::same(6);
+			s.spacing.scroll.bar_width = 7.0;
+			for font in s.text_styles.values_mut() {
+				font.size = font.size.max(13.5);
+			}
+		});
 	}
 }
 
-fn parse_hex(s: &str) -> Option<Color32> {
-	let hex = s.trim().strip_prefix('#')?;
-	if hex.len() != 6 {
-		return None;
+/// Toren's own fonts where they are installed, egui's elsewhere.
+pub fn fonts(ctx: &egui::Context) {
+	let mut f = FontDefinitions::default();
+	let add = |f: &mut FontDefinitions, name: &str, files: &[&str]| {
+		let found = files.iter().find_map(|p| fs::read(p).ok());
+		let Some(bytes) = found.filter(|b| ttf_parser::Face::parse(b, 0).is_ok()) else {
+			return false;
+		};
+		f.font_data.insert(name.into(), FontData::from_owned(bytes).into());
+		true
+	};
+	const DIR: &str = "/usr/share/fonts/TTF/";
+	let path = |file: &str| format!("{DIR}{file}");
+	let body = add(&mut f, "body", &[&path("SpaceGrotesk-Regular.ttf")]);
+	let bold = add(&mut f, "bold", &[&path("SpaceGrotesk-Medium.ttf"), &path("DejaVuSans-Bold.ttf")]);
+	let mono = add(&mut f, "mono", &[&path("JetBrainsMonoNerdFont-Regular.ttf")]);
+	let glyphs = add(&mut f, "glyphs", &[&path("MaterialSymbolsRounded.ttf")]);
+	let wide =
+		add(&mut f, "wide", &["/usr/share/fonts/noto/NotoSans-Regular.ttf", &path("DejaVuSans.ttf")]);
+	let proportional = f.families.entry(FontFamily::Proportional).or_default();
+	if body {
+		proportional.insert(0, "body".into());
 	}
-	let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-	let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-	let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-	Some(Color32::from_rgb(r, g, b))
+	if wide {
+		proportional.push("wide".into());
+	}
+	let all = proportional.clone();
+	let monospace = f.families.entry(FontFamily::Monospace).or_default();
+	if mono {
+		monospace.insert(0, "mono".into());
+	}
+	if wide {
+		monospace.push("wide".into());
+	}
+	let with = |own: bool, name: &str| {
+		own.then(|| name.to_string()).into_iter().chain(all.clone()).collect::<Vec<_>>()
+	};
+	f.families.insert(FontFamily::Name("strong".into()), with(bold, "bold"));
+	f.families.insert(FontFamily::Name("icons".into()), with(glyphs, "glyphs"));
+	ctx.set_fonts(f);
 }

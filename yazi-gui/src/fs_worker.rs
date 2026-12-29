@@ -4,10 +4,11 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::UNIX_EPOCH;
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Local};
+use eframe::egui;
 use tokio::runtime::Runtime;
 
 #[derive(Clone, Debug)]
@@ -23,12 +24,13 @@ pub struct FileEntry {
 
 impl FileEntry {
 	pub fn size_label(&self) -> String {
-		if self.is_dir { "DIR".to_string() } else { format_size(self.size) }
+		if self.is_dir { String::new() } else { format_size(self.size) }
 	}
 
+	/// When it was changed, the way a person would say it.
 	pub fn modified_label(&self) -> String {
 		DateTime::from_timestamp(self.modified_secs, 0)
-			.map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+			.map(|t| when(t.with_timezone(&Local), Local::now()))
 			.unwrap_or_default()
 	}
 
@@ -67,13 +69,22 @@ pub enum SortBy {
 #[derive(Clone, Debug)]
 pub struct DirLoadResult {
 	pub generation: u64,
-	pub entries: Vec<FileEntry>,
-	pub parent_entries: Vec<FileEntry>,
+	pub entries: Arc<Vec<FileEntry>>,
+	pub parent_entries: Arc<Vec<FileEntry>>,
 	pub error: Option<String>,
 }
 
+fn when(then: DateTime<Local>, now: DateTime<Local>) -> String {
+	match (now.date_naive() - then.date_naive()).num_days() {
+		0 => then.format("Today, %H:%M").to_string(),
+		1 => then.format("Yesterday, %H:%M").to_string(),
+		_ if then.year() == now.year() => then.format("%-d %b, %H:%M").to_string(),
+		_ => then.format("%-d %b %Y").to_string(),
+	}
+}
+
 pub fn format_size(bytes: u64) -> String {
-	const UNITS: &[&str] = &["B", "K", "M", "G", "T"];
+	const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
 	if bytes < 1024 {
 		return format!("{bytes} B");
 	}
@@ -137,6 +148,7 @@ pub fn sort_entries(entries: &mut [FileEntry], sort_by: SortBy, reverse: bool) {
 	});
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_dir_load(
 	rt: &Runtime,
 	tx: mpsc::Sender<DirLoadResult>,
@@ -145,26 +157,66 @@ pub fn spawn_dir_load(
 	show_hidden: bool,
 	sort_by: SortBy,
 	reverse: bool,
+	ctx: egui::Context,
 ) {
 	rt.spawn_blocking(move || {
 		let parent_entries = dir
 			.parent()
 			.and_then(|p| read_dir_entries(p, show_hidden, sort_by, reverse).ok())
+			.map(Arc::new)
 			.unwrap_or_default();
 		match read_dir_entries(&dir, show_hidden, sort_by, reverse) {
 			Ok(entries) => {
-				let _ = tx.send(DirLoadResult { generation, entries, parent_entries, error: None });
+				let _ = tx.send(DirLoadResult {
+					generation,
+					entries: Arc::new(entries),
+					parent_entries,
+					error: None,
+				});
 			}
 			Err(err) => {
 				let _ = tx.send(DirLoadResult {
 					generation,
-					entries: Vec::new(),
+					entries: Arc::default(),
 					parent_entries,
 					error: Some(err),
 				});
 			}
 		}
+		ctx.request_repaint();
 	});
+}
+
+/// Makes a new file or folder. One that is there already is left alone.
+pub fn create(target: &Path, is_dir: bool) -> Result<(), String> {
+	let made = if is_dir {
+		// "a/b" makes both
+		target.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::create_dir(target))
+	} else {
+		fs::OpenOptions::new().write(true).create_new(true).open(target).map(|_| ())
+	};
+	made.map_err(|e| named(&e, target))
+}
+
+/// Gives an entry another name, but never the name of another one.
+pub fn rename(from: &Path, to: &Path) -> Result<(), String> {
+	if from == to {
+		return Ok(());
+	}
+	if fs::symlink_metadata(to).is_ok() {
+		return Err(named(&io::ErrorKind::AlreadyExists.into(), to));
+	}
+	fs::rename(from, to).map_err(|e| named(&e, to))
+}
+
+fn named(e: &io::Error, path: &Path) -> String {
+	let name = path.file_name().unwrap_or_default().to_string_lossy();
+	match e.kind() {
+		io::ErrorKind::AlreadyExists => format!("“{name}” is already there"),
+		io::ErrorKind::PermissionDenied => "This folder does not allow changes".to_string(),
+		io::ErrorKind::NotFound => format!("“{name}” cannot be a name here"),
+		_ => e.to_string(),
+	}
 }
 
 pub fn open_with_system(path: &Path) {
@@ -509,7 +561,7 @@ pub fn is_archive_path(path: &Path) -> bool {
 pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<(), String> {
 	let lower = archive.to_string_lossy().to_ascii_lowercase();
 	let status = if lower.ends_with(".zip") {
-		Command::new("unzip").args(["-o"]).arg(archive).arg("-d").arg(dest_dir).status()
+		Command::new("unzip").args(["-n"]).arg(archive).arg("-d").arg(dest_dir).status()
 	} else if lower.ends_with(".tar")
 		|| lower.ends_with(".tar.gz")
 		|| lower.ends_with(".tgz")
@@ -519,9 +571,17 @@ pub fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<(), String> {
 		|| lower.ends_with(".tar.bz2")
 		|| lower.ends_with(".tbz2")
 	{
-		Command::new("tar").arg("-xf").arg(archive).arg("-C").arg(dest_dir).status()
-	} else if let Ok(st) =
-		Command::new("7z").arg("x").arg(archive).arg(format!("-o{}", dest_dir.display())).status()
+		Command::new("tar")
+			.args(["--skip-old-files", "-xf"])
+			.arg(archive)
+			.arg("-C")
+			.arg(dest_dir)
+			.status()
+	} else if let Ok(st) = Command::new("7z")
+		.args(["x", "-aou"])
+		.arg(archive)
+		.arg(format!("-o{}", dest_dir.display()))
+		.status()
 	{
 		Ok(st)
 	} else {
@@ -544,10 +604,14 @@ pub fn compress_items(
 		return Err("No items selected".to_string());
 	}
 	let out_path = dest_dir.join(archive_name);
+	if out_path.exists() {
+		return Err(format!("“{archive_name}” is already there"));
+	}
 	let lower = archive_name.to_ascii_lowercase();
 	let names: Vec<String> = sources
 		.iter()
-		.filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+		// ./ in front, so that a name that starts with - is not taken for an option
+		.filter_map(|p| p.file_name().map(|n| format!("./{}", n.to_string_lossy())))
 		.collect();
 
 	if lower.ends_with(".zip") {
@@ -604,6 +668,50 @@ mod tests {
 	fn natsort_orders_numbers_naturally() {
 		assert_eq!(natsort(b"file2.txt", b"file10.txt", true), Ordering::Less);
 		assert_eq!(natsort(b"img10", b"img2", true), Ordering::Greater);
+	}
+
+	#[test]
+	fn a_new_name_never_replaces_a_file() {
+		let base = std::env::temp_dir().join(format!("toren_files_names_{}", std::process::id()));
+		fs::create_dir_all(&base).unwrap();
+		let (a, b) = (base.join("a.txt"), base.join("b.txt"));
+		fs::write(&a, "first").unwrap();
+		fs::write(&b, "second").unwrap();
+		assert!(create(&a, false).is_err() && create(&a, true).is_err());
+		assert!(rename(&b, &a).unwrap_err().contains("already there"));
+		assert!(compress_items(std::slice::from_ref(&b), &base, "a.txt").is_err());
+		assert_eq!(fs::read_to_string(&a).unwrap(), "first");
+		assert_eq!(fs::read_to_string(&b).unwrap(), "second");
+		rename(&b, &base.join("c.txt")).unwrap();
+		create(&base.join("new"), true).unwrap();
+		assert!(base.join("c.txt").is_file() && base.join("new").is_dir());
+		fs::remove_dir_all(&base).unwrap();
+	}
+
+	#[test]
+	fn unpacking_keeps_the_files_that_are_there() {
+		let base = std::env::temp_dir().join(format!("toren_files_unpack_{}", std::process::id()));
+		fs::create_dir_all(&base).unwrap();
+		let file = base.join("-note.txt");
+		fs::write(&file, "old").unwrap();
+		compress_items(std::slice::from_ref(&file), &base, "x.tar.gz").unwrap();
+		fs::write(&file, "new").unwrap();
+		extract_archive(&base.join("x.tar.gz"), &base).unwrap();
+		assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+		fs::remove_dir_all(&base).unwrap();
+	}
+
+	#[test]
+	fn dates_are_said_plainly() {
+		let at = |s: &str| {
+			let t = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
+			t.and_local_timezone(Local).unwrap()
+		};
+		let now = at("2026-12-29 10:00");
+		assert_eq!(when(at("2026-12-29 09:05"), now), "Today, 09:05");
+		assert_eq!(when(at("2026-12-28 23:59"), now), "Yesterday, 23:59");
+		assert_eq!(when(at("2026-03-04 08:00"), now), "4 Mar, 08:00");
+		assert_eq!(when(at("2024-03-04 08:00"), now), "4 Mar 2024");
 	}
 
 	#[test]

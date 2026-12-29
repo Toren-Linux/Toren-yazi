@@ -4,31 +4,39 @@ The file manager of [Toren Linux](https://github.com/mohitjoer/Toren-Linux). A s
 
     toren-yazi [FOLDER]
 
-- Columns, a list or a grid, in tabs
+- A grid with small pictures, a list, or columns; in tabs
 - A preview of pictures, text and code beside the files
+- Choose files with the mouse, Ctrl and Shift, or the keys; drag them to a folder, the side bar or the trash
 - Copy, move, rename, make and unpack archives
-- Trash with restore, and folders you use often in the side bar
+- Trash with restore, folders pinned to the side bar, and the drives that are plugged in
+- Shows by itself what other programs change in the folder
 
 ## Keys
 
 | Key | Does |
 |---|---|
-| ↑ ↓ or `k` `j` | Move up and down |
-| → Enter or `l` | Open |
-| ← Backspace or `h` | Up one folder |
-| `g` / `G` | First / last |
-| Space | Select |
+| Arrows, or `j` `k` | Move; in the list and the columns ← goes up a folder and → opens |
+| Enter or `l` | Open |
+| Backspace or `h` | Up one folder |
+| `Alt+←` `Alt+→` | Back, forward |
+| Home `g` / End `G` | First / last |
+| Page Up / Page Down | Eight rows |
+| Shift and an arrow | Select up to there |
+| Space | Select, and on to the next |
 | `Ctrl+A` | Select all |
 | `Ctrl+C` `Ctrl+X` `Ctrl+V` or `y` `x` `p` | Copy, cut, paste |
 | Delete or `d` | To the trash |
 | F2 or `r` | Rename |
 | `a` / `A` | New file / new folder |
-| `/` or `Ctrl+F` | Filter |
+| `/` or `Ctrl+F` | Search in this folder |
 | `.` or `Ctrl+H` | Hidden files |
 | `Ctrl+L` | Type a folder |
-| `Ctrl+T` / `Ctrl+W` | New tab / close tab |
-| F3 | Preview on or off |
-| Escape | Clear the selection and the filter |
+| `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab` | New tab / close it / next one |
+| F3 | Preview |
+| F5 or `Ctrl+R` | Read the folder again |
+| Escape | Let go of the selection and the search |
+
+A click with the middle button opens a folder in a new tab.
 
 ## Build
 
