@@ -20,14 +20,18 @@ use crate::theme::{strong, text};
 const TILE: Vec2 = vec2(116.0, 126.0);
 const ROW: f32 = 32.0;
 const BAR: f32 = 30.0;
+/// How wide the side bar and how high the toolbar is.
+const SIDE: f32 = 196.0;
+const TOP: f32 = 50.0;
 
 impl TorenYaziApp {
 	pub fn draw(&mut self, ctx: &egui::Context) {
 		let wide = ctx.screen_rect().width();
+		// The toolbar and the side bar are one frame around the files
+		self.toolbar(ctx);
 		if wide >= 620.0 {
 			self.sidebar(ctx);
 		}
-		self.toolbar(ctx);
 		if self.tabs.len() > 1 {
 			self.tab_bar(ctx);
 		}
@@ -60,7 +64,20 @@ impl TorenYaziApp {
 					ViewMode::Columns => self.columns(ui),
 				}
 			});
+		if wide >= 620.0 && self.theme.round > 0 {
+			self.inner_corner(ctx);
+		}
 		self.ghost(ctx);
+	}
+
+	/// Where the toolbar and the side bar meet, the files have a round corner.
+	fn inner_corner(&self, ctx: &egui::Context) {
+		let round = self.theme.round + 4;
+		let size = Vec2::splat(round as f32);
+		let corner = Rect::from_min_size(pos2(SIDE, TOP), size);
+		let p = ctx.layer_painter(egui::LayerId::background());
+		p.rect_filled(corner, CornerRadius::ZERO, self.theme.surface);
+		p.rect_filled(corner, CornerRadius { nw: round, ..CornerRadius::ZERO }, self.theme.paper);
 	}
 
 	// ── Side bar ──────────────────────────────────────────────────────────────
@@ -74,10 +91,15 @@ impl TorenYaziApp {
 		let (mut eject, mut plug): (Option<Drive>, Option<String>) = (None, None);
 		let mut trash_rect = Rect::NOTHING;
 		let panel = egui::SidePanel::left("places")
-			.exact_width(196.0)
+			.exact_width(SIDE)
 			.resizable(false)
 			.show_separator_line(false)
-			.frame(Frame::NONE.fill(t.surface).inner_margin(Margin::symmetric(10, 12)))
+			.frame(Frame::NONE.fill(t.surface).inner_margin(Margin {
+				left: 10,
+				right: 10,
+				top: 2,
+				bottom: 12,
+			}))
 			.show(ctx, |ui| {
 				ui.spacing_mut().item_spacing.y = 2.0;
 				ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -247,9 +269,9 @@ impl TorenYaziApp {
 
 	fn toolbar(&mut self, ctx: &egui::Context) {
 		egui::TopBottomPanel::top("toolbar")
-			.exact_height(50.0)
+			.exact_height(TOP)
 			.show_separator_line(false)
-			.frame(Frame::NONE.fill(self.theme.paper).inner_margin(Margin::symmetric(12, 10)))
+			.frame(Frame::NONE.fill(self.theme.surface).inner_margin(Margin::symmetric(12, 10)))
 			.show(ctx, |ui| {
 				ui.horizontal_centered(|ui| {
 					ui.spacing_mut().item_spacing.x = 2.0;
@@ -321,7 +343,7 @@ impl TorenYaziApp {
 		let focused = ui.memory(|m| m.has_focus(Id::new("search")));
 		let line = if focused { t.accent } else { Color32::TRANSPARENT };
 		let (rect, _) = ui.allocate_exact_size(vec2(190.0, BAR), Sense::hover());
-		ui.painter().rect(rect, t.corner(), t.surface, Stroke::new(1.0_f32, line), StrokeKind::Inside);
+		ui.painter().rect(rect, t.corner(), t.paper, Stroke::new(1.0_f32, line), StrokeKind::Inside);
 		let glass =
 			Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), Vec2::splat(17.0));
 		icons::glyph(ui.painter(), glass, icons::SEARCH, t.dim);
@@ -354,7 +376,7 @@ impl TorenYaziApp {
 		if self.editing_path {
 			let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), BAR), Sense::hover());
 			let stroke = Stroke::new(1.0_f32, t.accent);
-			ui.painter().rect(rect, t.corner(), t.surface, stroke, StrokeKind::Inside);
+			ui.painter().rect(rect, t.corner(), t.paper, stroke, StrokeKind::Inside);
 			let field = rect.shrink2(vec2(8.0, 0.0));
 			let edit = egui::TextEdit::singleline(&mut self.path_input).frame(false);
 			let resp = ui.put(field, edit.vertical_align(Align::Center));
