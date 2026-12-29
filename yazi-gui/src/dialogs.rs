@@ -6,7 +6,10 @@ use std::time::Duration;
 use eframe::egui::{self, Align, Color32, Id, Key, Layout, Margin, RichText, Stroke, Ui, vec2};
 
 use crate::app::{CompressFormat, ModalKind, TorenYaziApp, things};
-use crate::fs_worker::{FileEntry, compress_items, create, empty_trash, format_size, rename};
+use crate::drives;
+use crate::fs_worker::{FileEntry, create, format_size, rename};
+use crate::jobs::{Clash, Step, Work, size_of};
+use crate::open_with::{self, Program};
 use crate::theme::{Theme, strong};
 
 const WIDTH: f32 = 340.0;
@@ -14,6 +17,8 @@ const WIDTH: f32 = 340.0;
 enum Answer {
 	Wait,
 	Yes,
+	Do(Clash),
+	With(Program),
 	No,
 }
 
@@ -56,15 +61,7 @@ impl TorenYaziApp {
 				ModalKind::ConfirmDelete { targets } => {
 					title(ui, &t, &format!("Move {} to the trash?", things(targets)));
 					let mut dont_ask = self.settings.dont_ask_trash;
-					ui.scope(|ui| {
-						let look = &mut ui.visuals_mut().widgets;
-						look.inactive.bg_stroke = Stroke::new(1.0_f32, t.dim);
-						look.hovered.bg_stroke = Stroke::new(1.0_f32, t.ink);
-						for state in [&mut look.inactive, &mut look.hovered, &mut look.active] {
-							state.corner_radius = egui::CornerRadius::same(t.round / 3);
-						}
-						ui.checkbox(&mut dont_ask, "Don't ask again");
-					});
+					tick(ui, &t, &mut dont_ask, "Don't ask again");
 					self.change(|s| s.dont_ask_trash = dont_ask);
 					buttons(ui, &t, "Move to the trash", true, enter && !new, true)
 				}
@@ -80,6 +77,109 @@ impl TorenYaziApp {
 					title(ui, &t, "Empty the trash?");
 					note(ui, &t, "Everything in it is deleted for good. This cannot be undone.");
 					buttons(ui, &t, "Empty the trash", true, false, true)
+				}
+				ModalKind::Clash { dest, taken, .. } => {
+					let to = crate::app::name_of(dest);
+					title(
+						ui,
+						&t,
+						&match taken.as_slice() {
+							[one] => format!("“{}” is already in “{to}”", crate::app::name_of(one)),
+							many => format!("{} of these names are already in “{to}”", many.len()),
+						},
+					);
+					if taken.len() > 1 {
+						let mut names: Vec<String> =
+							taken.iter().take(4).map(|p| crate::app::name_of(p)).collect();
+						if taken.len() > 4 {
+							names.push(format!("and {} more", taken.len() - 4));
+						}
+						note(ui, &t, &names.join(", "));
+					}
+					note(ui, &t, "What you replace goes to the trash.");
+					ui.add_space(8.0);
+					let line = vec2(ui.available_width(), 34.0);
+					ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
+						ui.spacing_mut().item_spacing.x = 6.0;
+						let mut answer = Answer::Wait;
+						if small(ui, &t, "Keep both", t.accent, t.on_accent) {
+							answer = Answer::Do(Clash::KeepBoth);
+						}
+						if small(ui, &t, "Replace", t.danger, t.on_danger) {
+							answer = Answer::Do(Clash::Replace);
+						}
+						if small(ui, &t, "Skip", t.raised, t.ink) {
+							answer = Answer::Do(Clash::Skip);
+						}
+						if small(ui, &t, "Cancel", t.raised, t.ink) {
+							answer = Answer::No;
+						}
+						answer
+					})
+					.inner
+				}
+				ModalKind::OpenWith { path, all, filter, always, .. } => {
+					title(ui, &t, &format!("Open “{}” with", crate::app::name_of(path)));
+					field(ui, filter, new, None);
+					let words = filter.to_lowercase();
+					let shown: Vec<&Program> =
+						all.iter().filter(|p| p.name.to_lowercase().contains(&words)).collect();
+					let mut picked = shown.first().filter(|_| enter && !new).map(|p| (*p).clone());
+					egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(
+						ui,
+						|ui| {
+							ui.spacing_mut().item_spacing.y = 2.0;
+							for (i, program) in shown.iter().enumerate() {
+								if !program.fits && (i == 0 || shown[i - 1].fits) {
+									ui.add_space(6.0);
+									ui.label(RichText::new("Other programs").size(12.5).color(t.dim));
+								}
+								let label = RichText::new(&program.name).color(t.ink);
+								let row = egui::Button::new(label).fill(Color32::TRANSPARENT);
+								let row = row
+									.min_size(vec2(ui.available_width() - 8.0, 30.0))
+									.wrap_mode(egui::TextWrapMode::Truncate);
+								if ui.add(row).clicked() {
+									picked = Some((*program).clone());
+								}
+							}
+							if shown.is_empty() {
+								note(ui, &t, "No program is called that.");
+							}
+						},
+					);
+					ui.add_space(4.0);
+					tick(ui, &t, always, "Always open this kind of file with it");
+					ui.add_space(4.0);
+					let line = vec2(ui.available_width(), 34.0);
+					let cancel = ui
+						.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
+							button(ui, &t, "Cancel", t.raised, t.ink, true)
+						})
+						.inner;
+					match picked {
+						Some(program) => Answer::With(program),
+						None if cancel => Answer::No,
+						None => Answer::Wait,
+					}
+				}
+				ModalKind::Connect { address, user, password } => {
+					title(ui, &t, "Connect to a server");
+					field(ui, address, new, None);
+					note(ui, &t, "Such as smb://nas/music or sftp://server");
+					for (label, value, secret) in
+						[("Name", &mut *user, false), ("Password", &mut *password, true)]
+					{
+						ui.label(RichText::new(label).color(t.dim));
+						ui.add(
+							egui::TextEdit::singleline(value)
+								.password(secret)
+								.desired_width(f32::INFINITY)
+								.margin(Margin::symmetric(10, 8)),
+						);
+					}
+					note(ui, &t, "Leave both empty for a server that is open to all.");
+					buttons(ui, &t, "Connect", false, enter, !address.trim().is_empty())
 				}
 				ModalKind::Compress { targets, name, format } => {
 					title(ui, &t, &format!("Compress {}", things(targets)));
@@ -116,6 +216,19 @@ impl TorenYaziApp {
 		});
 		match shown.inner {
 			Answer::Yes => self.answered(modal, in_trash),
+			Answer::Do(clash) => {
+				if let ModalKind::Clash { sources, dest, cut, .. } = modal {
+					self.transfer_with(sources, dest, cut, Some(clash));
+				}
+			}
+			Answer::With(program) => {
+				if let ModalKind::OpenWith { path, kind, always, .. } = modal {
+					if always && !kind.is_empty() {
+						open_with::always(&program, &kind);
+					}
+					open_with::open(&program, &path);
+				}
+			}
 			Answer::No => {}
 			Answer::Wait if shown.should_close() && !new => {}
 			Answer::Wait => self.modal = Some(modal),
@@ -129,6 +242,7 @@ impl TorenYaziApp {
 				let target = here.join(name.trim().trim_start_matches('/'));
 				match create(&target, is_dir) {
 					Ok(()) => {
+						self.undos.push(vec![Step::Remove(target.clone())]);
 						self.tab_mut().pending_select = Some(target);
 						self.reload();
 					}
@@ -142,6 +256,9 @@ impl TorenYaziApp {
 				let to = target.with_file_name(name.trim().replace('/', "-"));
 				match rename(&target, &to) {
 					Ok(()) => {
+						if to != target {
+							self.undos.push(vec![Step::Back { from: to.clone(), to: target }]);
+						}
 						self.tab_mut().pending_select = Some(to);
 						self.reload();
 					}
@@ -151,17 +268,10 @@ impl TorenYaziApp {
 					}
 				}
 			}
-			ModalKind::ConfirmDelete { targets } if in_trash => self.delete_items(&targets),
-			ModalKind::ConfirmDelete { targets } => self.trash_items(&targets),
-			ModalKind::TrashFailed { targets, .. } => self.delete_items(&targets),
-			ModalKind::ConfirmEmptyTrash => {
-				match empty_trash() {
-					Ok(()) => self.say("The trash is empty"),
-					Err(e) => self.say(e),
-				}
-				self.tab_mut().selected.clear();
-				self.reload();
-			}
+			ModalKind::ConfirmDelete { targets } if in_trash => self.delete_items(targets),
+			ModalKind::ConfirmDelete { targets } => self.trash_items(targets),
+			ModalKind::TrashFailed { targets, .. } => self.delete_items(targets),
+			ModalKind::ConfirmEmptyTrash => self.start(Work::EmptyTrash),
 			ModalKind::Compress { targets, name, format } => {
 				let name = name.trim();
 				let file = if name.ends_with(format.ext()) {
@@ -169,17 +279,14 @@ impl TorenYaziApp {
 				} else {
 					format!("{name}{}", format.ext())
 				};
-				match compress_items(&targets, &here, &file) {
-					Ok(()) => {
-						self.say(format!("Made “{file}”"));
-						self.tab_mut().selected.clear();
-						self.tab_mut().pending_select = Some(here.join(file));
-					}
-					Err(e) => self.say(e),
-				}
-				self.reload();
+				self.start(Work::Compress { targets, dest: here, name: file });
 			}
-			ModalKind::Properties { .. } => {}
+			ModalKind::Connect { address, user, password } => {
+				self.say("Connecting…");
+				let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+				drives::connect(address, user.trim().to_string(), password, tx, ctx);
+			}
+			ModalKind::Properties { .. } | ModalKind::Clash { .. } | ModalKind::OpenWith { .. } => {}
 		}
 	}
 
@@ -198,7 +305,7 @@ impl TorenYaziApp {
 		ctx.data_mut(|d| d.insert_temp(id, slot.clone()));
 		let (path, ctx) = (entry.path.clone(), ctx.clone());
 		std::thread::spawn(move || {
-			let size = size_of(&path);
+			let size = size_of(&path, &Default::default());
 			if let Ok(mut s) = slot.lock() {
 				*s = Some(size);
 			}
@@ -206,22 +313,6 @@ impl TorenYaziApp {
 		});
 		None
 	}
-}
-
-fn size_of(dir: &Path) -> u64 {
-	let mut total = 0_u64;
-	let mut todo = vec![dir.to_path_buf()];
-	while let Some(dir) = todo.pop() {
-		for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-			// of a link itself, not of what it points to
-			match entry.metadata() {
-				Ok(m) if m.is_dir() => todo.push(entry.path()),
-				Ok(m) => total = total.saturating_add(m.len()),
-				Err(_) => {}
-			}
-		}
-	}
-	total
 }
 
 fn title(ui: &mut Ui, t: &Theme, words: &str) {
@@ -265,6 +356,25 @@ fn buttons(ui: &mut Ui, t: &Theme, yes: &str, risky: bool, enter: bool, ready: b
 		}
 	})
 	.inner
+}
+
+fn small(ui: &mut Ui, t: &Theme, label: &str, fill: Color32, ink: Color32) -> bool {
+	let words = RichText::new(label).color(ink);
+	ui.add(egui::Button::new(words).fill(fill).corner_radius(t.corner()).min_size(vec2(0.0, 34.0)))
+		.clicked()
+}
+
+/// A box to tick.
+fn tick(ui: &mut Ui, t: &Theme, on: &mut bool, label: &str) {
+	ui.scope(|ui| {
+		let look = &mut ui.visuals_mut().widgets;
+		look.inactive.bg_stroke = Stroke::new(1.0_f32, t.dim);
+		look.hovered.bg_stroke = Stroke::new(1.0_f32, t.ink);
+		for state in [&mut look.inactive, &mut look.hovered, &mut look.active] {
+			state.corner_radius = egui::CornerRadius::same(t.round / 3);
+		}
+		ui.checkbox(on, label);
+	});
 }
 
 fn button(ui: &mut Ui, t: &Theme, label: &str, fill: Color32, ink: Color32, ready: bool) -> bool {

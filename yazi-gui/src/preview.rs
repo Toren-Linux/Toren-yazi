@@ -10,7 +10,7 @@ use syntect::parsing::SyntaxSet;
 use tokio::runtime::Runtime;
 
 use crate::fs_worker::{FileEntry, SortBy, read_dir_entries};
-use crate::thumbs::is_picture;
+use crate::thumbs::{has_still, is_picture, still};
 
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 static THEME_SET: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
@@ -29,7 +29,7 @@ pub enum PreviewKind {
 	Image {
 		size: [usize; 2],
 		rgba: Vec<u8>,
-		whole: [u32; 2],
+		whole: Option<[u32; 2]>,
 	},
 	Text(Vec<Vec<HighlightSpan>>),
 	Binary,
@@ -81,7 +81,15 @@ fn build_preview(path: &Path, show_hidden: bool, dark: bool) -> PreviewKind {
 			let img = if whole[0].max(whole[1]) > 900 { img.thumbnail(900, 900) } else { img };
 			let thumb = img.to_rgba8();
 			let size = [thumb.width() as usize, thumb.height() as usize];
-			return PreviewKind::Image { size, rgba: thumb.into_raw(), whole };
+			return PreviewKind::Image { size, rgba: thumb.into_raw(), whole: Some(whole) };
+		}
+	}
+
+	if has_still(path) {
+		if let Some(img) = still(path, 900) {
+			let still = img.to_rgba8();
+			let size = [still.width() as usize, still.height() as usize];
+			return PreviewKind::Image { size, rgba: still.into_raw(), whole: None };
 		}
 	}
 

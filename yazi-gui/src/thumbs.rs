@@ -2,11 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use eframe::egui::{self, ColorImage, TextureHandle};
 
+use image::DynamicImage;
+
+use crate::drives::is_remote;
 use crate::fs_worker::FileEntry;
 
 const THREADS: usize = 3;
@@ -39,6 +43,15 @@ pub struct Thumbs {
 pub fn is_picture(path: &Path) -> bool {
 	let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
 	matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tga")
+}
+
+/// Files of which a program can make a still picture.
+pub fn has_still(path: &Path) -> bool {
+	let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+	matches!(
+		ext.as_str(),
+		"mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "mpg" | "mpeg" | "wmv" | "ogv" | "ts" | "pdf"
+	)
 }
 
 impl Thumbs {
@@ -94,7 +107,8 @@ impl Thumbs {
 
 	/// The picture, once it is there. Asks for it the first time.
 	pub fn get(&mut self, entry: &FileEntry) -> Option<TextureHandle> {
-		if entry.is_dir || entry.size > MAX_BYTES || !is_picture(&entry.path) {
+		let picture = is_picture(&entry.path) && entry.size <= MAX_BYTES;
+		if entry.is_dir || !(picture || has_still(&entry.path)) || is_remote(&entry.path) {
 			return None;
 		}
 		if let Some(k) = self.kept.get_mut(&entry.path) {
@@ -115,7 +129,7 @@ impl Thumbs {
 }
 
 fn make(path: &Path) -> Option<ColorImage> {
-	let picture = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+	let picture = if is_picture(path) { open(path)? } else { still(path, SIDE)? };
 	let small = if picture.width().max(picture.height()) > SIDE {
 		picture.thumbnail(SIDE, SIDE)
 	} else {
@@ -124,4 +138,34 @@ fn make(path: &Path) -> Option<ColorImage> {
 	.to_rgba8();
 	let size = [small.width() as usize, small.height() as usize];
 	Some(ColorImage::from_rgba_unmultiplied(size, &small))
+}
+
+fn open(path: &Path) -> Option<DynamicImage> {
+	image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()
+}
+
+/// One picture of a video, or the first page of a PDF.
+pub fn still(path: &Path, side: u32) -> Option<DynamicImage> {
+	static COUNT: AtomicU64 = AtomicU64::new(0);
+	let name =
+		format!("toren-files-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+	let base = std::env::temp_dir().join(name);
+	let out = base.with_extension("png");
+	let side = side.to_string();
+	let mut command = Command::new("timeout");
+	command.arg("10");
+	if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+		command.args(["pdftoppm", "-png", "-singlefile", "-f", "1", "-l", "1", "-scale-to", &side]);
+		command.arg(path).arg(&base);
+	} else {
+		command
+			.args(["ffmpegthumbnailer", "-s", &side, "-c", "png", "-i"])
+			.arg(path)
+			.arg("-o")
+			.arg(&out);
+	}
+	let made = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+	let picture = made.ok().filter(|s| s.success()).and_then(|_| open(&out));
+	let _ = std::fs::remove_file(&out);
+	picture
 }

@@ -73,10 +73,14 @@ impl Person {
 
 	/// Until the folder and what is in it has been read.
 	fn wait(&mut self) {
-		for _ in 0..6 {
+		for n in 0..300 {
 			std::thread::sleep(Duration::from_millis(12));
 			self.frame(vec![], NONE);
+			if n >= 5 && self.app.jobs.is_empty() {
+				break;
+			}
 		}
+		assert!(self.app.jobs.is_empty(), "the work does not end");
 	}
 
 	fn key(&mut self, key: Key, modifiers: Modifiers) {
@@ -454,7 +458,7 @@ fn archives_and_properties() {
 	me.menu("Work", "Compress…");
 	me.click("tar.xz");
 	me.key(Key::Enter, NONE);
-	assert!(me.has("Work.tar.xz"), "{:?}", me.app.message());
+	assert!(me.has("Work.tar.xz"), "{:?}", me.app.message().map(|m| m.0));
 	fs::remove_dir_all(me.dir.join("Work")).unwrap();
 	me.key(Key::F5, NONE);
 	me.menu("Work.tar.xz", "Extract here");
@@ -496,5 +500,117 @@ fn every_view_fits_a_small_window() {
 			assert!(name.1.right() <= size.x, "{view:?} runs out of a window of {size}");
 		}
 	}
+	me.done();
+}
+
+#[test]
+fn a_name_that_is_taken() {
+	let mut me = Person::new("taken");
+	fs::write(me.dir.join("Docs/a.txt"), "old").unwrap();
+	me.drag(in_folder(&me, "a.txt"), in_folder(&me, "Docs"));
+	assert!(me.sees("“a.txt” is already in “Docs”"));
+	me.click("Skip");
+	assert!(me.sees("Nothing was changed") && me.has("a.txt"));
+	me.drag(in_folder(&me, "a.txt"), in_folder(&me, "Docs"));
+	me.click("Cancel");
+	assert!(me.app.modal.is_none() && me.has("a.txt"));
+	me.drag(in_folder(&me, "a.txt"), in_folder(&me, "Docs"));
+	me.click("Keep both");
+	assert_eq!(fs::read_to_string(me.dir.join("Docs/a.txt")).unwrap(), "old");
+	assert!(!me.has("a.txt") && me.has("Docs/a_copy1.txt"));
+	me.done();
+}
+
+#[test]
+fn undo_with_the_key_the_word_and_the_menu() {
+	let mut me = Person::new("undo");
+	me.key(Key::Z, CTRL);
+	assert!(me.sees("There is nothing to undo"));
+	me.drag(in_folder(&me, "a.txt"), in_folder(&me, "Docs"));
+	assert!(!me.has("a.txt"));
+	me.click("Undo");
+	assert!(me.has("a.txt") && !me.has("Docs/a.txt"));
+	me.click("b.txt");
+	me.key(Key::F2, NONE);
+	me.write("named");
+	me.key(Key::Enter, NONE);
+	assert!(me.has("named.txt"));
+	me.key(Key::Z, CTRL);
+	assert!(me.has("b.txt") && !me.has("named.txt"));
+	me.drag(in_folder(&me, "c.txt"), in_folder(&me, "Work"));
+	me.click_at(pos2(900.0, 600.0), PointerButton::Secondary, NONE);
+	me.click("Undo");
+	assert!(me.has("c.txt"));
+	assert!(me.app.undos.is_empty());
+	me.done();
+}
+
+#[test]
+fn the_search_goes_into_the_folders() {
+	let mut me = Person::new("deep");
+	fs::create_dir_all(me.dir.join("Docs/x/y")).unwrap();
+	fs::write(me.dir.join("Docs/x/y/Inner two.txt"), "").unwrap();
+	me.click("\u{e8ef}"); // the list says where
+	me.key(Key::Slash, NONE);
+	me.write("inner");
+	assert!(me.sees("Nothing here is called") && me.sees("It may be in a folder inside"));
+	me.click("And in all folders inside");
+	std::thread::sleep(Duration::from_millis(220));
+	me.wait();
+	assert!(me.sees("inner.txt") && me.sees("Inner two.txt") && me.sees("in Docs/x/y"));
+	me.click("In this folder"); // back
+	std::thread::sleep(Duration::from_millis(220));
+	me.wait();
+	assert!(!me.sees("inner.txt"));
+	me.key(Key::Escape, NONE);
+	std::thread::sleep(Duration::from_millis(220));
+	me.wait();
+	assert!(me.sees("a.txt"));
+	me.key(Key::F, Modifiers { shift: true, ..CTRL });
+	me.write("two");
+	std::thread::sleep(Duration::from_millis(220));
+	me.wait();
+	me.click("Inner two.txt");
+	me.key(Key::Escape, NONE);
+	me.done();
+}
+
+#[test]
+fn programs_and_servers() {
+	let mut me = Person::new("programs");
+	me.click_at(me.find("a.txt"), PointerButton::Secondary, NONE);
+	me.click("Open with…");
+	assert!(me.sees("Open “a.txt” with") && me.sees("Always open this kind of file with it"));
+	me.write("no program has this name");
+	assert!(me.sees("No program is called that."));
+	me.click("Cancel");
+	me.click("Connect to a server");
+	assert!(me.sees("Such as smb://nas/music"));
+	me.write("http://x");
+	me.key(Key::Enter, NONE);
+	me.wait();
+	assert!(me.sees("An address is like smb://server/folder"));
+
+	let stick = me.dir.join("Work");
+	me.app.drives = vec![
+		crate::drives::Drive {
+			name: "PHOTOS".into(),
+			device: Some("/x".into()),
+			place: Some(stick.clone()),
+			leaves: true,
+		},
+		crate::drives::Drive {
+			name: "8G drive".into(),
+			device: Some("/y".into()),
+			place: None,
+			leaves: true,
+		},
+	];
+	me.wait();
+	assert!(me.sees("8G drive"));
+	me.click("PHOTOS");
+	assert_eq!(me.here(), stick);
+	let ejects = me.seen.iter().filter(|(t, _)| t == "\u{e8fb}").count();
+	assert_eq!(ejects, 1, "only one that is open can be closed");
 	me.done();
 }

@@ -126,12 +126,8 @@ fn default_bookmarks() -> Vec<PathBuf> {
 	out
 }
 
-/// Disks and sticks that are open, as the desktop mounts them.
-pub fn drives() -> Vec<PathBuf> {
-	drives_in(&fs::read_to_string("/proc/mounts").unwrap_or_default())
-}
-
-fn drives_in(mounts: &str) -> Vec<PathBuf> {
+/// Disks that are open, as the desktop mounts them.
+pub fn drives_in(mounts: &str) -> Vec<PathBuf> {
 	mounts
 		.lines()
 		.filter_map(|l| l.split(' ').nth(1))

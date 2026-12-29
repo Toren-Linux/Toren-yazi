@@ -1,7 +1,11 @@
 mod app;
+mod clipboard;
 mod dialogs;
+mod drives;
 mod fs_worker;
 mod icons;
+mod jobs;
+mod open_with;
 mod preview;
 mod settings;
 mod theme;
@@ -23,6 +27,12 @@ struct Args {
 }
 
 fn main() -> eframe::Result<()> {
+	// This program again, as the keeper of what was copied (clipboard.rs)
+	let mut words = std::env::args().skip(1);
+	if words.next().as_deref() == Some(clipboard::HOLD) {
+		clipboard::hold(words.next().as_deref() == Some("cut"));
+		return Ok(());
+	}
 	let args = Args::parse();
 	let start_dir = args
 		.path

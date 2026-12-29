@@ -9,11 +9,10 @@ use eframe::egui::{
 };
 
 use crate::app::{ModalKind, TorenYaziApp, ViewMode, name_of, things};
-use crate::fs_worker::{
-	FileEntry, SortBy, extract_archive, format_size, is_archive_path, restore_from_trash,
-	trash_files_dir,
-};
+use crate::drives::{self, Drive};
+use crate::fs_worker::{FileEntry, SortBy, format_size, is_archive_path, trash_files_dir};
 use crate::icons;
+use crate::jobs::Work;
 use crate::preview::PreviewKind;
 use crate::settings::save_bookmarks;
 use crate::theme::{strong, text};
@@ -31,6 +30,9 @@ impl TorenYaziApp {
 		self.toolbar(ctx);
 		if self.tabs.len() > 1 {
 			self.tab_bar(ctx);
+		}
+		if !self.tab().filter.is_empty() {
+			self.where_to_search(ctx);
 		}
 		self.status(ctx);
 		if self.settings.preview && self.settings.view != ViewMode::Columns && wide >= 780.0 {
@@ -68,7 +70,8 @@ impl TorenYaziApp {
 		let trash = trash_files_dir();
 		let mut drops: Vec<(Rect, PathBuf)> = Vec::new();
 		let mut go = None;
-		let (mut unpin, mut empty) = (None, false);
+		let (mut unpin, mut empty, mut connect) = (None, false, false);
+		let (mut eject, mut plug): (Option<Drive>, Option<String>) = (None, None);
 		let mut trash_rect = Rect::NOTHING;
 		let panel = egui::SidePanel::left("places")
 			.exact_width(196.0)
@@ -112,12 +115,51 @@ impl TorenYaziApp {
 					});
 					ui.add_space(14.0);
 					row(ui, icons::COMPUTER, "System", Path::new("/"));
-					for dir in &self.drives {
-						let r = row(ui, icons::USB, &name_of(dir), dir);
-						drops.push((r.rect, dir.clone()));
+					for drive in &self.drives {
+						let icon = if drive.device.is_some() { icons::USB } else { icons::REMOTE };
+						let here = drive.place.as_ref() == Some(&self.tab().cwd);
+						let r = self.place(ui, icon, &drive.name, here);
+						let button = Rect::from_center_size(
+							pos2(r.rect.right() - 16.0, r.rect.center().y),
+							Vec2::splat(24.0),
+						);
+						if drive.leaves && drive.place.is_some() {
+							let out = ui.interact(button, Id::new(("eject", &drive.name)), Sense::click());
+							let ink = if out.hovered() { t.ink } else { t.dim };
+							ui.painter().rect_filled(button, t.corner(), t.surface);
+							icons::glyph(ui.painter(), button.shrink(3.0), icons::EJECT, ink);
+							if out.on_hover_text("Take it out safely").clicked() {
+								eject = Some(drive.clone());
+								continue;
+							}
+						}
+						match &drive.place {
+							Some(place) => {
+								if r.clicked() {
+									go = Some((place.clone(), false));
+								}
+								drops.push((r.rect, place.clone()));
+							}
+							None if r.clicked() => plug = drive.device.clone(),
+							None => {}
+						}
+					}
+					if self.place(ui, icons::ADD, "Connect to a server", false).clicked() {
+						connect = true;
 					}
 				});
 			});
+		if let Some(drive) = eject {
+			self.say(format!("Closing “{}”…", drive.name));
+			drives::eject(drive, self.tx.clone(), ctx.clone());
+		}
+		if let Some(device) = plug {
+			drives::open(device, self.tx.clone(), ctx.clone());
+		}
+		if connect {
+			let empty = String::new;
+			self.ask(ModalKind::Connect { address: empty(), user: empty(), password: empty() });
+		}
 		if empty {
 			self.ask(ModalKind::ConfirmEmptyTrash);
 		}
@@ -187,7 +229,7 @@ impl TorenYaziApp {
 		}
 		self.dragging = None;
 		if trash.contains(at) {
-			self.trash_items(&paths);
+			self.trash_items(paths);
 		} else if let Some((_, dir)) = folder {
 			self.move_into(&paths, dir);
 		} else if pins {
@@ -300,7 +342,9 @@ impl TorenYaziApp {
 			self.focus_filter = false;
 		}
 		if resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-			self.tab_mut().filter.clear();
+			let tab = self.tab_mut();
+			tab.filter.clear();
+			tab.deep = false;
 			resp.surrender_focus();
 		}
 	}
@@ -437,8 +481,37 @@ impl TorenYaziApp {
 		}
 	}
 
+	/// Below the search: whether it is for this folder only.
+	fn where_to_search(&mut self, ctx: &egui::Context) {
+		let t = self.theme.clone();
+		egui::TopBottomPanel::top("where_to_search")
+			.exact_height(34.0)
+			.show_separator_line(false)
+			.frame(Frame::NONE.fill(t.paper).inner_margin(Margin::symmetric(12, 2)))
+			.show(ctx, |ui| {
+				ui.horizontal_centered(|ui| {
+					ui.spacing_mut().item_spacing.x = 4.0;
+					for (deep, label) in [(false, "In this folder"), (true, "And in all folders inside")] {
+						let on = self.tab().deep == deep;
+						let ink = if on { t.ink } else { t.dim };
+						let g = ui.painter().layout_no_wrap(label.to_string(), text(13.0), ink);
+						let (rect, resp) = ui.allocate_exact_size(g.size() + vec2(20.0, 10.0), Sense::click());
+						if on || resp.hovered() {
+							let fill = if on { t.chosen() } else { t.raised };
+							ui.painter().rect_filled(rect, t.corner(), fill);
+						}
+						ui.painter().galley(rect.min + vec2(10.0, 5.0), g, ink);
+						if resp.clicked() {
+							self.tab_mut().deep = deep;
+						}
+					}
+				});
+			});
+	}
+
 	fn status(&mut self, ctx: &egui::Context) {
 		let t = self.theme.clone();
+		let mut undo = false;
 		egui::TopBottomPanel::bottom("status")
 			.exact_height(30.0)
 			.show_separator_line(false)
@@ -465,8 +538,17 @@ impl TorenYaziApp {
 					let g = one_line(ui.painter(), &left, text(12.5), t.dim, max);
 					ui.label(g);
 					ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+						if !self.jobs.is_empty() {
+							self.work(ui);
+							return;
+						}
+						if let Some((_, true)) = self.message() {
+							let word = egui::Label::new(RichText::new("Undo").size(12.5).color(t.accent));
+							let word = ui.add(word.sense(Sense::click()));
+							undo = word.on_hover_text("Ctrl+Z").clicked();
+						}
 						let say = match (self.message(), &self.clipboard) {
-							(Some(m), _) => Some((m.to_string(), t.ink)),
+							(Some((m, _)), _) => Some((m.to_string(), t.ink)),
 							(None, Some(cb)) => {
 								let what = if cb.cut { "to move" } else { "to copy" };
 								Some((format!("{} {what} here  Ctrl+V", things(&cb.paths)), t.dim))
@@ -479,6 +561,50 @@ impl TorenYaziApp {
 					});
 				});
 			});
+		if undo {
+			self.undo();
+		}
+	}
+
+	/// How far the work is that goes on beside the window, with a way to stop it.
+	fn work(&self, ui: &mut Ui) {
+		use std::sync::atomic::Ordering::Relaxed;
+		let t = &self.theme;
+		let Some(job) = self.jobs.first() else { return };
+		// what is done at once does not flash by
+		if job.started.elapsed().as_millis() < 250 {
+			return;
+		}
+		let stopping = job.progress.stop.load(Relaxed);
+		if !stopping && self.tool(ui, icons::CLOSE, "Stop", true, false) {
+			job.progress.stop.store(true, Relaxed);
+		}
+		let (done, total) = (job.progress.done.load(Relaxed), job.progress.total.load(Relaxed));
+		let (rect, _) = ui.allocate_exact_size(vec2(120.0, 6.0), Sense::hover());
+		ui.painter().rect_filled(rect, CornerRadius::same(3), t.hover);
+		let part = if total > 0 {
+			(0.0, (done as f32 / total as f32).min(1.0))
+		} else {
+			// not known how much there is: a piece that goes to and fro
+			let at = (job.started.elapsed().as_secs_f32() * 1.6).sin() * 0.35 + 0.35;
+			(at, at + 0.3)
+		};
+		let x = rect.left() + part.0 * rect.width()..=rect.left() + part.1 * rect.width();
+		let bar = Rect::from_x_y_ranges(x, rect.y_range());
+		ui.painter().rect_filled(bar, CornerRadius::same(3), t.accent);
+		let mut words = if stopping { "Stopping…".to_string() } else { job.label.clone() };
+		if total > 0 && !stopping {
+			words = format!("{words}  ·  {} of {}", format_size(done), format_size(total));
+			let secs = job.started.elapsed().as_secs_f64();
+			if done > 0 && secs > 2.0 {
+				let left = (total.saturating_sub(done)) as f64 / (done as f64 / secs);
+				words = format!("{words}  ·  {} left", span(left));
+			}
+		}
+		if self.jobs.len() > 1 {
+			words = format!("{words}  (and {} more)", self.jobs.len() - 1);
+		}
+		ui.label(one_line(ui.painter(), &words, text(12.5), t.ink, ui.available_width()));
 	}
 
 	// ── The folder ────────────────────────────────────────────────────────────
@@ -491,10 +617,16 @@ impl TorenYaziApp {
 		}
 		let (title, more) = if let Some(e) = &tab.load_error {
 			("This folder cannot be shown".to_string(), e.clone())
+		} else if !tab.loaded && tab.deep && !tab.filter.is_empty() {
+			("Searching…".to_string(), String::new())
 		} else if !tab.loaded {
 			return true;
 		} else if !tab.filter.is_empty() {
-			(format!("Nothing here is called “{}”", tab.filter), "Escape shows all again".to_string())
+			(
+				format!("Nothing here is called “{}”", tab.filter),
+				if tab.deep { "Escape shows all again" } else { "It may be in a folder inside" }
+					.to_string(),
+			)
 		} else if self.is_in_trash() {
 			("The trash is empty".to_string(), String::new())
 		} else {
@@ -583,7 +715,11 @@ impl TorenYaziApp {
 		job.halign = Align::Center;
 		let name = ui.painter().layout_job(job);
 		ui.painter().galley(pos2(rect.center().x, rect.top() + 86.0), name.clone(), t.ink);
-		let resp = if name.elided { resp.on_hover_text(&entry.name) } else { resp };
+		let resp = match &entry.within {
+			Some(folder) if !folder.is_empty() => resp.on_hover_text(format!("In {folder}")),
+			_ if name.elided => resp.on_hover_text(&entry.name),
+			_ => resp,
+		};
 		self.use_entry(&resp, idx, entry);
 	}
 
@@ -675,7 +811,16 @@ impl TorenYaziApp {
 			None => icons::entry(ui.painter(), at, entry, &self.theme),
 		}
 		let g = one_line(ui.painter(), &entry.name, text(13.5), ink, rect.width() - 34.0);
-		ui.painter().galley(pos2(rect.left() + 30.0, rect.center().y - g.size().y / 2.0), g, ink);
+		let (at, y) = (rect.left() + 30.0, rect.center().y);
+		let end = at + g.size().x + 10.0;
+		ui.painter().galley(pos2(at, y - g.size().y / 2.0), g, ink);
+		if let Some(folder) =
+			entry.within.as_ref().filter(|f| !f.is_empty() && end + 40.0 < rect.right())
+		{
+			let dim = self.theme.dim.gamma_multiply(0.8);
+			let g = one_line(ui.painter(), &format!("in {folder}"), text(12.0), dim, rect.right() - end);
+			ui.painter().galley(pos2(end, y - g.size().y / 2.0), g, dim);
+		}
 	}
 
 	/// The colour behind an entry that is chosen or under the pointer.
@@ -783,7 +928,7 @@ impl TorenYaziApp {
 			facts.push(entry.size_label());
 		}
 		if let PreviewKind::Image { whole, .. } = &kind {
-			facts.push(format!("{} × {}", whole[0], whole[1]));
+			facts.extend(whole.map(|w| format!("{} × {}", w[0], w[1])));
 		}
 		if let PreviewKind::Directory(items) = &kind {
 			facts.push(match items.len() {
@@ -856,8 +1001,11 @@ impl TorenYaziApp {
 			self.open_tab(entry.path.clone());
 			return;
 		}
-		if resp.secondary_clicked() && !self.tab().selected.contains(&entry.path) {
-			self.click(idx, egui::Modifiers::NONE);
+		if resp.secondary_clicked() {
+			self.look_at_clipboard();
+			if !self.tab().selected.contains(&entry.path) {
+				self.click(idx, egui::Modifiers::NONE);
+			}
 		}
 		if resp.drag_started() {
 			self.dragging = Some((entry.clone(), self.targets_of(entry)));
@@ -899,12 +1047,7 @@ impl TorenYaziApp {
 
 	fn menu_in_trash(&mut self, ui: &mut Ui, entry: &FileEntry, targets: Vec<PathBuf>) {
 		if item(ui, "Restore", "") {
-			match restore_from_trash(&targets) {
-				Ok(()) => self.say(format!("Restored {}", things(&targets))),
-				Err(e) => self.say(e),
-			}
-			self.tab_mut().selected.clear();
-			self.reload();
+			self.start(Work::Restore(targets.clone()));
 		}
 		if item(ui, "Properties", "") {
 			self.ask(ModalKind::Properties { entry: entry.clone(), total_size: None });
@@ -920,6 +1063,9 @@ impl TorenYaziApp {
 		if item(ui, "Open", "Enter") {
 			self.tab_mut().cursor = idx;
 			self.activate_current();
+		}
+		if one && !entry.is_dir && item(ui, "Open with…", "") {
+			self.open_with(entry.path.clone());
 		}
 		if entry.is_dir {
 			if item(ui, "Open in a new tab", "") {
@@ -945,11 +1091,8 @@ impl TorenYaziApp {
 			self.ask(ModalKind::Rename { target: entry.path.clone(), name: entry.name.clone() });
 		}
 		if is_archive_path(&entry.path) && item(ui, "Extract here", "") {
-			match extract_archive(&entry.path, &self.tab().cwd) {
-				Ok(()) => self.say(format!("Extracted “{}”", entry.name)),
-				Err(e) => self.say(e),
-			}
-			self.reload();
+			let dest = entry.path.parent().unwrap_or(&self.tab().cwd).to_path_buf();
+			self.start(Work::Extract { archive: entry.path.clone(), dest });
 		}
 		if item(ui, "Compress…", "") {
 			let name = if one { entry.name.clone() } else { name_of(&self.tab().cwd) };
@@ -984,6 +1127,9 @@ impl TorenYaziApp {
 		if resp.clicked() {
 			self.tab_mut().selected.clear();
 		}
+		if resp.secondary_clicked() {
+			self.look_at_clipboard();
+		}
 		let in_trash = self.is_in_trash();
 		resp.context_menu(|ui| {
 			ui.set_min_width(200.0);
@@ -998,6 +1144,9 @@ impl TorenYaziApp {
 				if item(ui, &format!("Paste {}", things(&cb.paths)), "Ctrl+V") {
 					self.paste();
 				}
+			}
+			if !self.undos.is_empty() && item(ui, "Undo", "Ctrl+Z") {
+				self.undo();
 			}
 			ui.separator();
 			let hidden = self.settings.hidden;
@@ -1051,6 +1200,16 @@ impl Cells {
 	}
 	fn only_size(row: Rect) -> Self {
 		if row.width() > 260.0 { Self::cut(row, 70.0, 0.0) } else { Self::cut(row, 0.0, 0.0) }
+	}
+}
+
+/// "40 seconds", "3 minutes"
+fn span(seconds: f64) -> String {
+	match seconds.ceil() as u64 {
+		0..=1 => "1 second".to_string(),
+		s @ 2..=59 => format!("{s} seconds"),
+		60..=119 => "1 minute".to_string(),
+		s => format!("{} minutes", s / 60),
 	}
 }
 

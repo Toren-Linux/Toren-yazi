@@ -5,10 +5,13 @@ The file manager of [Toren Linux](https://github.com/mohitjoer/Toren-Linux). A s
     toren-yazi [FOLDER]
 
 - A grid with small pictures, a list, or columns; in tabs
-- A preview of pictures, text and code beside the files
+- A preview of pictures, videos, PDFs, text and code beside the files
 - Choose files with the mouse, Ctrl and Shift, or the keys; drag them to a folder, the side bar or the trash
-- Copy, move, rename, make and unpack archives
-- Trash with restore, folders pinned to the side bar, and the drives that are plugged in
+- Copy, move, rename, make and unpack archives, beside the window: with progress, a way to stop, and undo
+- Asks when a name is taken; what is replaced goes to the trash
+- Copy and paste files to and from other programs, and "Open with"
+- Search in the folder, and in all folders inside it
+- Trash with restore, folders pinned to the side bar, drives to open and take out safely, and folders of other computers (`smb`, `sftp`, `dav`, `ftp`, `nfs`)
 - Shows by itself what other programs change in the folder
 
 ## Keys
@@ -25,10 +28,12 @@ The file manager of [Toren Linux](https://github.com/mohitjoer/Toren-Linux). A s
 | Space | Select, and on to the next |
 | `Ctrl+A` | Select all |
 | `Ctrl+C` `Ctrl+X` `Ctrl+V` or `y` `x` `p` | Copy, cut, paste |
+| `Ctrl+Z` | Undo |
 | Delete or `d` | To the trash |
 | F2 or `r` | Rename |
 | `a` / `A` | New file / new folder |
 | `/` or `Ctrl+F` | Search in this folder |
+| `Ctrl+Shift+F` | Search in all folders inside too |
 | `.` or `Ctrl+H` | Hidden files |
 | `Ctrl+L` | Type a folder |
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab` | New tab / close it / next one |
@@ -37,6 +42,10 @@ The file manager of [Toren Linux](https://github.com/mohitjoer/Toren-Linux). A s
 | Escape | Let go of the selection and the search |
 
 A click with the middle button opens a folder in a new tab.
+
+## Uses, where they are installed
+
+`gio` (trash, servers), `udisksctl` (drives), `ffmpegthumbnailer` and `pdftoppm` (pictures of videos and PDFs), `unzip`, `zip`, `tar` and `7z` (archives), `gvfs-smb` (Windows shares).
 
 ## Build
 

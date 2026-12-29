@@ -3,16 +3,20 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Key, Modifiers, TextureHandle};
 use tokio::runtime::Runtime;
 
+use crate::clipboard;
+use crate::drives::{self, Drive};
 use crate::fs_worker::{
-	DirLoadResult, FileEntry, copy_or_move_items, delete_permanently, move_to_trash,
-	open_with_system, spawn_dir_load, trash_files_dir,
+	DirLoadResult, FileEntry, open_with_system, spawn_dir_load, spawn_search, trash_files_dir,
 };
+use crate::jobs::{Clash, Job, Step, Work, clashes};
+use crate::open_with::{self, Program};
 use crate::preview::{PreviewKind, PreviewResult, spawn_preview};
 use crate::settings::{self, Settings};
 use crate::theme::{self, Theme};
@@ -37,6 +41,8 @@ pub struct TabState {
 	pub anchor: usize,
 	pub selected: HashSet<PathBuf>,
 	pub filter: String,
+	/// The search looks into all folders inside too.
+	pub deep: bool,
 	pub load_error: Option<String>,
 	pub loaded: bool,
 	pub pending_select: Option<PathBuf>,
@@ -54,6 +60,7 @@ impl TabState {
 			anchor: 0,
 			selected: HashSet::new(),
 			filter: String::new(),
+			deep: false,
 			load_error: None,
 			loaded: false,
 			pending_select: None,
@@ -67,6 +74,7 @@ impl TabState {
 		self.cursor = 0;
 		self.anchor = 0;
 		self.filter.clear();
+		self.deep = false;
 		self.selected.clear();
 		self.entries = Arc::default();
 		self.loaded = false;
@@ -130,6 +138,25 @@ pub enum ModalKind {
 		reason: String,
 	},
 	ConfirmEmptyTrash,
+	/// Names that are taken where these are going.
+	Clash {
+		sources: Vec<PathBuf>,
+		dest: PathBuf,
+		cut: bool,
+		taken: Vec<PathBuf>,
+	},
+	OpenWith {
+		path: PathBuf,
+		kind: String,
+		all: Vec<Program>,
+		filter: String,
+		always: bool,
+	},
+	Connect {
+		address: String,
+		user: String,
+		password: String,
+	},
 	Compress {
 		targets: Vec<PathBuf>,
 		name: String,
@@ -146,6 +173,20 @@ pub enum ModalKind {
 pub struct Clipboard {
 	pub cut: bool,
 	pub paths: Vec<PathBuf>,
+}
+
+/// News from work beside the window.
+pub enum Event {
+	Drives(Vec<Drive>),
+	Open(PathBuf),
+	Say(String),
+}
+
+struct Message {
+	text: String,
+	at: Instant,
+	/// What it tells of can be undone.
+	undo: bool,
 }
 
 /// The shortest time between two frames, as there is no vsync to wait for.
@@ -171,9 +212,19 @@ pub struct TorenYaziApp {
 	/// The dialog has just opened.
 	pub modal_new: bool,
 	pub clipboard: Option<Clipboard>,
-	message: Option<(String, Instant)>,
+	message: Option<Message>,
+	pub jobs: Vec<Job>,
+	/// How to take back what was done, the last at the end.
+	pub undos: Vec<Vec<Step>>,
+	pub tx: mpsc::Sender<Event>,
+	events: mpsc::Receiver<Event>,
+	/// What the search was last begun for, and when to begin the next.
+	searched: (String, bool),
+	search_at: Option<Instant>,
+	pasted: bool,
+	closing: Option<Instant>,
 	pub bookmarks: Vec<PathBuf>,
-	pub drives: Vec<PathBuf>,
+	pub drives: Vec<Drive>,
 	/// What is being dragged: the entry under the pointer, and all that goes with it.
 	pub dragging: Option<(FileEntry, Vec<PathBuf>)>,
 	/// Tiles beside each other in the grid, for the arrow keys.
@@ -181,7 +232,8 @@ pub struct TorenYaziApp {
 
 	dir_tx: mpsc::Sender<DirLoadResult>,
 	dir_rx: mpsc::Receiver<DirLoadResult>,
-	dir_gen: u64,
+	/// The number of the last request; older answers are not looked at.
+	dir_gen: Arc<AtomicU64>,
 	folder_changed: Option<SystemTime>,
 	looked: Instant,
 
@@ -203,6 +255,8 @@ impl TorenYaziApp {
 		theme.apply(ctx);
 		let (dir_tx, dir_rx) = mpsc::channel();
 		let (prev_tx, prev_rx) = mpsc::channel();
+		let (tx, events) = mpsc::channel();
+		drives::watch(tx.clone(), ctx.clone());
 		let mut app = Self {
 			ctx: ctx.clone(),
 			rt: Runtime::new().expect("tokio runtime"),
@@ -219,13 +273,21 @@ impl TorenYaziApp {
 			modal_new: false,
 			clipboard: None,
 			message: None,
+			jobs: Vec::new(),
+			undos: Vec::new(),
+			tx,
+			events,
+			searched: Default::default(),
+			search_at: None,
+			pasted: false,
+			closing: None,
 			bookmarks: settings::load_bookmarks(),
-			drives: settings::drives(),
+			drives: Vec::new(),
 			dragging: None,
 			grid_cols: 1,
 			dir_tx,
 			dir_rx,
-			dir_gen: 0,
+			dir_gen: Arc::default(),
 			folder_changed: None,
 			looked: Instant::now(),
 			prev_tx,
@@ -254,11 +316,12 @@ impl TorenYaziApp {
 	}
 
 	pub fn say(&mut self, text: impl Into<String>) {
-		self.message = Some((text.into(), Instant::now()));
+		self.message = Some(Message { text: text.into(), at: Instant::now(), undo: false });
 	}
 
-	pub fn message(&self) -> Option<&str> {
-		self.message.as_ref().map(|m| m.0.as_str())
+	/// What to say, and whether it can be undone.
+	pub fn message(&self) -> Option<(&str, bool)> {
+		self.message.as_ref().map(|m| (m.text.as_str(), m.undo && !self.undos.is_empty()))
 	}
 
 	pub fn ask(&mut self, modal: ModalKind) {
@@ -266,24 +329,93 @@ impl TorenYaziApp {
 		self.modal_new = true;
 	}
 
-	pub fn delete_items(&mut self, targets: &[PathBuf]) {
-		match delete_permanently(targets) {
-			Ok(()) => self.say(format!("Deleted {}", things(targets))),
-			Err(e) => self.say(e),
-		}
+	pub fn start(&mut self, work: Work) {
 		self.tab_mut().selected.clear();
+		self.jobs.push(work.start(&self.ctx));
+	}
+
+	fn poll_jobs(&mut self) {
+		let mut done = Vec::new();
+		self.jobs.retain(|job| match job.result.try_recv() {
+			Ok(out) => {
+				done.push(out);
+				false
+			}
+			Err(mpsc::TryRecvError::Empty) => true,
+			Err(mpsc::TryRecvError::Disconnected) => false,
+		});
+		if done.is_empty() {
+			if !self.jobs.is_empty() {
+				self.ctx.request_repaint_after(Duration::from_millis(120));
+			}
+			return;
+		}
+		for out in done {
+			if !out.said.is_empty() {
+				let undo = !out.undo.is_empty();
+				self.message = Some(Message { text: out.said, at: Instant::now(), undo });
+			}
+			if !out.undo.is_empty() {
+				self.undos.push(out.undo);
+				if self.undos.len() > 30 {
+					self.undos.remove(0);
+				}
+			}
+			if let Some(kept) = out.kept {
+				self.ask(ModalKind::TrashFailed { targets: kept.kept, reason: kept.reason });
+			}
+			let tab = self.tab_mut();
+			if out.show.as_ref().and_then(|p| p.parent()) == Some(tab.cwd.as_path()) {
+				tab.pending_select = out.show;
+			}
+		}
 		self.reload();
 	}
 
-	/// Move items to the trash; ask what to do with any the trash refused.
-	pub fn trash_items(&mut self, targets: &[PathBuf]) {
-		let res = move_to_trash(targets);
-		self.tab_mut().selected.clear();
-		self.reload();
-		match res {
-			Ok(()) => self.say(format!("Moved {} to the trash", things(targets))),
-			Err(e) => self.ask(ModalKind::TrashFailed { targets: e.kept, reason: e.reason }),
+	fn hear(&mut self) {
+		while let Ok(event) = self.events.try_recv() {
+			match event {
+				Event::Drives(drives) => self.drives = drives,
+				Event::Open(place) => self.navigate_to(place, None),
+				Event::Say(text) => self.say(text),
+			}
 		}
+	}
+
+	/// Closing the window would break off a copy: that takes a second try.
+	fn stay_for_work(&mut self) {
+		if self.jobs.is_empty() || !self.ctx.input(|i| i.viewport().close_requested()) {
+			return;
+		}
+		if self.closing.is_some_and(|at| at.elapsed() < Duration::from_secs(6)) {
+			// it takes away what is half done
+			for job in &self.jobs {
+				job.progress.stop.store(true, Relaxed);
+			}
+			for job in &self.jobs {
+				let _ = job.result.recv_timeout(Duration::from_secs(3));
+			}
+		} else {
+			self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+			self.closing = Some(Instant::now());
+			self.say("Still working. Close again to stop it");
+		}
+	}
+
+	pub fn undo(&mut self) {
+		match self.undos.pop() {
+			Some(steps) => self.start(Work::Undo(steps)),
+			None => self.say("There is nothing to undo"),
+		}
+	}
+
+	pub fn delete_items(&mut self, targets: Vec<PathBuf>) {
+		self.start(Work::Delete(targets));
+	}
+
+	/// Move items to the trash; ask what to do with any the trash refused.
+	pub fn trash_items(&mut self, targets: Vec<PathBuf>) {
+		self.start(Work::Trash(targets));
 	}
 
 	/// To the trash, or for good when it is the trash that is open; asks first.
@@ -292,7 +424,7 @@ impl TorenYaziApp {
 			return;
 		}
 		if self.settings.dont_ask_trash && !self.is_in_trash() {
-			self.trash_items(&targets);
+			self.trash_items(targets);
 		} else {
 			self.ask(ModalKind::ConfirmDelete { targets });
 		}
@@ -303,31 +435,79 @@ impl TorenYaziApp {
 			return;
 		}
 		self.say(format!("{} {}", if cut { "Cut" } else { "Copied" }, things(&paths)));
-		self.clipboard = Some(Clipboard { cut, paths });
+		let all = Clipboard { cut, paths };
+		clipboard::offer(&all);
+		self.clipboard = Some(all);
+	}
+
+	/// Another program may have copied files since.
+	pub fn look_at_clipboard(&mut self) {
+		if let Some(now) = clipboard::read() {
+			self.clipboard = now;
+		}
 	}
 
 	pub fn paste(&mut self) {
-		let Some(cb) = self.clipboard.clone() else { return };
-		match copy_or_move_items(&cb.paths, &self.tab().cwd, cb.cut) {
-			Ok(()) => {
-				self.say(format!("{} {}", if cb.cut { "Moved" } else { "Pasted" }, things(&cb.paths)));
-				if cb.cut {
-					self.clipboard = None;
-				}
-				self.tab_mut().selected.clear();
-			}
-			Err(e) => self.say(e),
+		self.look_at_clipboard();
+		match self.clipboard.clone() {
+			Some(cb) => self.transfer(cb.paths, self.tab().cwd.clone(), cb.cut),
+			None => self.say("There are no files to paste"),
 		}
-		self.reload();
+	}
+
+	/// Copies or moves; asks first when a name is taken.
+	pub fn transfer(&mut self, sources: Vec<PathBuf>, dest: PathBuf, cut: bool) {
+		let taken = clashes(&sources, &dest);
+		if taken.is_empty() {
+			self.transfer_with(sources, dest, cut, None);
+		} else {
+			self.ask(ModalKind::Clash { sources, dest, cut, taken });
+		}
+	}
+
+	pub fn transfer_with(
+		&mut self,
+		sources: Vec<PathBuf>,
+		dest: PathBuf,
+		cut: bool,
+		clash: Option<Clash>,
+	) {
+		// what was cut can be pasted once
+		if cut && self.clipboard.as_ref().is_some_and(|c| c.cut && c.paths == sources) {
+			self.clipboard = None;
+			clipboard::clear();
+		}
+		self.start(Work::Transfer { sources, dest, cut, clash });
 	}
 
 	pub fn move_into(&mut self, paths: &[PathBuf], dir: &Path) {
-		match copy_or_move_items(paths, dir, true) {
-			Ok(()) => self.say(format!("Moved {} to “{}”", things(paths), name_of(dir))),
-			Err(e) => self.say(e),
+		self.transfer(paths.to_vec(), dir.to_path_buf(), true);
+	}
+
+	pub fn open_with(&mut self, path: PathBuf) {
+		let kind = open_with::kind_of(&path);
+		let all = open_with::programs(&kind);
+		self.ask(ModalKind::OpenWith { path, kind, all, filter: String::new(), always: false });
+	}
+
+	/// A search in all folders begins when the person stops typing.
+	fn search_when_typed(&mut self) {
+		let now = (self.tab().filter.trim().to_string(), self.tab().deep);
+		if now != self.searched {
+			if now.1 || self.searched.1 {
+				self.search_at = Some(Instant::now() + Duration::from_millis(200));
+			}
+			self.searched = now;
 		}
-		self.tab_mut().selected.clear();
-		self.reload();
+		if let Some(at) = self.search_at {
+			let left = at.saturating_duration_since(Instant::now());
+			if left.is_zero() {
+				self.search_at = None;
+				self.reload();
+			} else {
+				self.ctx.request_repaint_after(left);
+			}
+		}
 	}
 
 	pub fn change(&mut self, with: impl FnOnce(&mut Settings)) {
@@ -345,30 +525,40 @@ impl TorenYaziApp {
 	}
 
 	pub fn reload(&mut self) {
-		self.dir_gen += 1;
+		let number = self.dir_gen.fetch_add(1, Relaxed) + 1;
 		self.looked = Instant::now();
-		let cwd = self.tab().cwd.clone();
+		let tab = &mut self.tabs[self.active_tab];
+		let cwd = tab.cwd.clone();
 		self.folder_changed = fs::metadata(&cwd).and_then(|m| m.modified()).ok();
-		spawn_dir_load(
-			&self.rt,
-			self.dir_tx.clone(),
-			self.dir_gen,
-			cwd,
-			self.settings.hidden,
-			self.settings.sort,
-			self.settings.reverse,
-			self.ctx.clone(),
-		);
+		let s = self.settings;
+		if tab.deep && !tab.filter.trim().is_empty() {
+			tab.loaded = false;
+			tab.entries = Arc::default();
+			spawn_search(
+				&self.rt,
+				self.dir_tx.clone(),
+				number,
+				self.dir_gen.clone(),
+				cwd,
+				tab.filter.trim().to_string(),
+				s.hidden,
+				s.sort,
+				s.reverse,
+				self.ctx.clone(),
+			);
+			return;
+		}
+		let (tx, ctx) = (self.dir_tx.clone(), self.ctx.clone());
+		spawn_dir_load(&self.rt, tx, number, cwd, s.hidden, s.sort, s.reverse, ctx);
 	}
 
 	/// Shows what another program did in this folder, such as a download.
 	fn look_for_changes(&mut self) {
-		if !self.ctx.input(|i| i.focused) {
+		if !self.ctx.input(|i| i.focused) || self.tab().deep {
 			return;
 		}
 		if self.looked.elapsed() >= LOOK {
 			self.looked = Instant::now();
-			self.drives = settings::drives();
 			let now = fs::metadata(&self.tab().cwd).and_then(|m| m.modified()).ok();
 			if now != self.folder_changed {
 				self.reload();
@@ -513,12 +703,14 @@ impl TorenYaziApp {
 
 	fn poll_workers(&mut self) {
 		while let Ok(res) = self.dir_rx.try_recv() {
-			if res.generation != self.dir_gen {
+			if res.generation != self.dir_gen.load(Relaxed) {
 				continue;
 			}
 			let tab = self.tab_mut();
 			tab.entries = res.entries;
-			tab.parent_entries = res.parent_entries;
+			if !tab.deep {
+				tab.parent_entries = res.parent_entries;
+			}
 			tab.load_error = res.error;
 			tab.loaded = true;
 			let there: HashSet<&PathBuf> = tab.entries.iter().map(|e| &e.path).collect();
@@ -563,13 +755,20 @@ impl TorenYaziApp {
 				has(|e| matches!(e, egui::Event::Paste(_))),
 			)
 		});
+		// It says nothing at all when there are files but no text: then the key that
+		// is let go of tells
+		let let_go = ctx.input(|i| i.modifiers.ctrl && i.key_released(Key::V));
+		let paste = paste || (let_go && !std::mem::take(&mut self.pasted));
+		if paste && !let_go {
+			self.pasted = true;
+		}
 		if copy || (m.ctrl && pressed(Key::C)) {
 			return self.take(false, self.target_paths());
 		}
 		if cut || (m.ctrl && pressed(Key::X)) {
 			return self.take(true, self.target_paths());
 		}
-		if paste || (m.ctrl && pressed(Key::V)) {
+		if paste {
 			return self.paste();
 		}
 		if m.ctrl {
@@ -585,6 +784,9 @@ impl TorenYaziApp {
 				self.go_tab(to % n);
 			} else if pressed(Key::F) {
 				self.focus_filter = true;
+				self.tab_mut().deep = m.shift;
+			} else if pressed(Key::Z) {
+				self.undo();
 			} else if pressed(Key::H) {
 				self.change(|s| s.hidden = !s.hidden);
 			} else if pressed(Key::R) {
@@ -685,6 +887,7 @@ impl TorenYaziApp {
 			let tab = self.tab_mut();
 			tab.selected.clear();
 			tab.filter.clear();
+			tab.deep = false;
 		}
 	}
 }
@@ -726,6 +929,9 @@ impl eframe::App for TorenYaziApp {
 impl TorenYaziApp {
 	pub fn frame(&mut self, ctx: &egui::Context) {
 		self.poll_workers();
+		self.poll_jobs();
+		self.hear();
+		self.stay_for_work();
 		self.thumbs.collect(ctx);
 		self.look_for_changes();
 		self.handle_keys();
@@ -733,13 +939,15 @@ impl TorenYaziApp {
 
 		self.draw(ctx);
 		self.draw_dialog(ctx);
+		self.search_when_typed();
 
 		// Let go somewhere that takes nothing
 		if self.dragging.is_some() && ctx.input(|i| i.pointer.any_released()) {
 			self.dragging = None;
 		}
-		if let Some((_, at)) = &self.message {
-			let left = SAY.saturating_sub(at.elapsed());
+		if let Some(message) = &self.message {
+			let stay = if message.undo { SAY * 2 } else { SAY };
+			let left = stay.saturating_sub(message.at.elapsed());
 			if left.is_zero() {
 				self.message = None;
 			}
