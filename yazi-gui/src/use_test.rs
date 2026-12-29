@@ -236,6 +236,12 @@ fn the_views_and_what_they_show() {
 	assert_eq!(me.app.settings.view, ViewMode::Grid);
 	me.key(Key::F3, NONE);
 	me.click("b.txt");
+	// the first text takes a while on a busy computer
+	for _ in 0..40 {
+		if !me.sees("bbbb") {
+			me.wait();
+		}
+	}
 	assert!(me.app.settings.preview && me.sees("bbbb"), "the text of the file");
 	me.click("\u{e8f4}");
 	assert!(!me.app.settings.preview && !me.sees("bbbb"));
@@ -453,6 +459,32 @@ fn the_trash_asks_first() {
 	me.click("Cancel");
 	me.click("Trash");
 	assert_eq!(me.here(), trash_files_dir());
+	me.done();
+}
+
+#[test]
+fn a_question_does_not_take_the_place_of_another() {
+	let mut me = Person::new("later");
+	me.click("b.txt");
+	me.key(Key::F2, NONE);
+	let targets = vec![me.dir.join("a.txt")];
+	me.app.ask_later(ModalKind::TrashFailed { targets, reason: String::new() });
+	me.wait();
+	assert!(matches!(me.app.modal, Some(ModalKind::Rename { .. })));
+	me.key(Key::Escape, NONE);
+	assert!(me.sees("“a.txt” could not go to the trash"));
+	// a click that was on its way does nothing
+	me.app.modal_at = std::time::Instant::now();
+	me.click("Delete for good");
+	assert!(me.has("a.txt") && me.app.modal.is_some());
+	std::thread::sleep(Duration::from_millis(750));
+	me.click("Delete for good");
+	assert!(!me.has("a.txt") && me.has("b.txt"));
+	// a new file before it: the same one is still the current one
+	me.click("b.txt");
+	fs::write(me.dir.join("a1.txt"), "").unwrap();
+	me.key(Key::F5, NONE);
+	assert_eq!(me.app.target_paths(), [me.dir.join("b.txt")]);
 	me.done();
 }
 

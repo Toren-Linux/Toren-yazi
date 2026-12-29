@@ -71,11 +71,20 @@ impl TorenYaziApp {
 					if !reason.is_empty() {
 						note(ui, &t, reason);
 					}
-					buttons(ui, &t, "Delete for good", true, false, true)
+					// It comes by itself: the second click of a double click must not hit it
+					let ready = self.modal_at.elapsed() > Duration::from_millis(700);
+					if !ready {
+						ctx.request_repaint_after(Duration::from_millis(100));
+					}
+					buttons(ui, &t, "Delete for good", true, false, ready)
 				}
 				ModalKind::ConfirmEmptyTrash => {
 					title(ui, &t, "Empty the trash?");
-					note(ui, &t, "Everything in it is deleted for good. This cannot be undone.");
+					note(
+						ui,
+						&t,
+						"All of it, also on other disks, is deleted for good. This cannot be undone.",
+					);
 					buttons(ui, &t, "Empty the trash", true, false, true)
 				}
 				ModalKind::Clash { dest, taken, .. } => {

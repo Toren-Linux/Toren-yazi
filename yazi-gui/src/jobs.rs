@@ -126,7 +126,8 @@ impl Work {
 				let said = if undo.is_empty() {
 					String::new()
 				} else {
-					format!("Moved {} to the trash", things(&paths))
+					let gone: Vec<PathBuf> = paths.iter().filter(gone).cloned().collect();
+					format!("Moved {} to the trash", things(&gone))
 				};
 				Outcome { said, undo, kept, ..Outcome::default() }
 			}
@@ -205,6 +206,10 @@ fn one(
 		match clash {
 			Some(Clash::Skip) => return Ok(()),
 			Some(Clash::KeepBoth) => dst = unique_copy_path(dest, &name.to_string_lossy()),
+			// it would go to the trash with that folder
+			Some(Clash::Replace) if src.starts_with(&dst) => {
+				return Err(format!("“{}” cannot replace the folder it is in", name_of(src)));
+			}
 			Some(Clash::Replace) => {
 				move_to_trash(std::slice::from_ref(&dst))
 					.map_err(|_| format!("“{}” could not be replaced", name_of(&dst)))?;
@@ -226,6 +231,7 @@ fn one(
 
 /// Moves, also to another disk: there it is copied, and gone here only after that.
 pub fn shift(src: &Path, dst: &Path, p: &Progress) -> Result<(), String> {
+	free(dst)?;
 	match fs::rename(src, dst) {
 		Ok(()) => Ok(()),
 		Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
@@ -242,8 +248,15 @@ pub fn shift(src: &Path, dst: &Path, p: &Progress) -> Result<(), String> {
 	}
 }
 
+/// Nothing is there. Another job may have put something there since the question was asked.
+fn free(dst: &Path) -> Result<(), String> {
+	if there(dst) { Err(said(&io::ErrorKind::AlreadyExists.into(), dst)) } else { Ok(()) }
+}
+
 /// Copies, or leaves nothing behind.
 fn copy_whole(src: &Path, dst: &Path, p: &Progress) -> Result<(), String> {
+	// or what is there would be taken for a copy that failed, and removed
+	free(dst)?;
 	let done = copy(src, dst, p);
 	if done.is_err() {
 		let _ = match fs::symlink_metadata(dst) {
@@ -455,6 +468,22 @@ mod tests {
 		assert!(out.failed && out.said == STOPPED);
 		assert_eq!(fs::read_dir(d.join("to")).unwrap().count(), 0);
 		assert!(d.join("big").exists());
+		fs::remove_dir_all(&d).unwrap();
+	}
+
+	#[test]
+	fn what_is_there_already_is_not_removed() {
+		let d = place("there");
+		fs::write(d.join("a"), "new").unwrap();
+		fs::write(d.join("to/a"), "old").unwrap();
+		let p = Progress::default();
+		assert!(copy_whole(&d.join("a"), &d.join("to/a"), &p).is_err());
+		assert!(shift(&d.join("a"), &d.join("to/a"), &p).is_err());
+		assert_eq!(fs::read_to_string(d.join("to/a")).unwrap(), "old");
+		// x/x to where x is
+		fs::create_dir_all(d.join("x/x")).unwrap();
+		let out = go(&[d.join("x/x")], &d, true, Some(Clash::Replace));
+		assert!(out.failed && out.undo.is_empty() && d.join("x/x").is_dir());
 		fs::remove_dir_all(&d).unwrap();
 	}
 

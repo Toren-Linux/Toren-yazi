@@ -93,6 +93,10 @@ fn build_preview(path: &Path, show_hidden: bool, dark: bool) -> PreviewKind {
 		}
 	}
 
+	// opening a pipe would wait for ever, and so would the window when it closes
+	if !path.metadata().is_ok_and(|m| m.is_file()) {
+		return PreviewKind::Binary;
+	}
 	const MAX_BYTES: usize = 96 * 1024;
 	let Ok(mut file) = File::open(path) else {
 		return PreviewKind::Error("Cannot open file".to_string());
@@ -133,4 +137,18 @@ fn build_preview(path: &Path, show_hidden: bool, dark: bool) -> PreviewKind {
 		lines.push(spans);
 	}
 	PreviewKind::Text(lines)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_pipe_is_not_waited_for() {
+		let pipe = std::env::temp_dir().join(format!("toren_files_pipe_{}", std::process::id()));
+		let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+		assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+		assert!(matches!(build_preview(&pipe, false, true), PreviewKind::Binary));
+		std::fs::remove_file(&pipe).unwrap();
+	}
 }

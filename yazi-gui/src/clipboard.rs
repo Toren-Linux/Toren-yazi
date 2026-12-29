@@ -14,7 +14,7 @@ use wl_clipboard_rs::copy::{self, MimeSource, Options, Source};
 use wl_clipboard_rs::paste;
 
 use crate::app::Clipboard;
-use crate::fs_worker::percent_decode;
+use crate::fs_worker::percent_path;
 
 /// Says also whether the files are to be moved; file managers know it.
 const FILES: &str = "x-special/gnome-copied-files";
@@ -120,7 +120,7 @@ fn from_uris(text: &str) -> Option<Clipboard> {
 	let cut = lines.peek() == Some(&"cut");
 	let paths: Vec<PathBuf> = lines
 		.filter_map(|l| l.strip_prefix("file://"))
-		.map(|p| PathBuf::from(percent_decode(p.strip_prefix("localhost").unwrap_or(p))))
+		.map(|p| percent_path(p.strip_prefix("localhost").unwrap_or(p)))
 		.collect();
 	(!paths.is_empty()).then_some(Clipboard { cut, paths })
 }

@@ -106,11 +106,21 @@ pub fn read_dir_entries(
 	sort_by: SortBy,
 	reverse: bool,
 ) -> Result<Vec<FileEntry>, String> {
-	let rd = fs::read_dir(dir).map_err(|e| e.to_string())?;
+	// The trash shows what other disks keep in theirs, too
+	let in_trash = dir == trash_files_dir();
+	let others = if in_trash { other_trashes() } else { Vec::new() };
+	let own = match fs::read_dir(dir) {
+		Ok(rd) => rd.flatten().collect(),
+		Err(_) if !others.is_empty() => Vec::new(),
+		Err(e) => return Err(e.to_string()),
+	};
+	let theirs =
+		others.iter().filter_map(|t| fs::read_dir(&t.files).ok()).flat_map(|rd| rd.flatten());
 	let mut entries = Vec::new();
-	for item in rd.flatten() {
+	for item in own.into_iter().chain(theirs) {
 		let name = item.file_name().to_string_lossy().into_owned();
-		if !show_hidden && name.starts_with('.') {
+		// all of it in the trash: what is emptied must have been there to see
+		if !show_hidden && !in_trash && name.starts_with('.') {
 			continue;
 		}
 		let path = item.path();
@@ -251,7 +261,157 @@ pub fn trash_info_dir() -> PathBuf {
 		.join("Trash/info")
 }
 
+/// A trash: the items, a record for each, and the disk its records are relative to.
+#[derive(Debug)]
+struct Trash {
+	files: PathBuf,
+	info: PathBuf,
+	top: Option<PathBuf>,
+}
+
+impl Trash {
+	fn home() -> Self {
+		Self { files: trash_files_dir(), info: trash_info_dir(), top: None }
+	}
+
+	fn record(&self, name: &std::ffi::OsStr) -> PathBuf {
+		let mut name = name.to_os_string();
+		name.push(".trashinfo");
+		self.info.join(name)
+	}
+
+	/// Where the item of a record was.
+	fn origin(&self, record: &str) -> Option<PathBuf> {
+		let path = percent_path(record.lines().find_map(|l| l.strip_prefix("Path="))?.trim());
+		let path = self.top.as_ref().map_or(path.clone(), |top| top.join(path));
+		// a disk from elsewhere may say anything: it only has a say about itself
+		let up = path.components().any(|c| c == std::path::Component::ParentDir);
+		let ours = self.top.as_ref().is_none_or(|top| path.starts_with(top) && path != *top);
+		(path.is_absolute() && !up && ours && path.file_name().is_some()).then_some(path)
+	}
+
+	/// Whether this place is on the disk of the trash, also when links are followed.
+	fn reaches(&self, place: &Path) -> bool {
+		self
+			.top
+			.as_ref()
+			.is_none_or(|top| fs::canonicalize(top).is_ok_and(|t| real(place).starts_with(t)))
+	}
+}
+
+/// The trashes of the disk mounted at TOP: /disk/.Trash-1000 or /disk/.Trash/1000. Only
+/// a real folder of our own counts; anyone may put something else there. A .Trash for all
+/// has to have the sticky bit, or others could swap what is in it.
+fn trashes_at(top: &Path) -> Vec<Trash> {
+	let uid = unsafe { libc::getuid() };
+	let own = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid);
+	let shared = top.join(".Trash");
+	let mut found = vec![top.join(format!(".Trash-{uid}"))];
+	if fs::symlink_metadata(&shared).is_ok_and(|m| m.is_dir() && m.mode() & 0o1000 != 0) {
+		found.push(shared.join(uid.to_string()));
+	}
+	found
+		.into_iter()
+		.filter(|d| own(d) && own(&d.join("files")) && own(&d.join("info")))
+		.map(|d| Trash { files: d.join("files"), info: d.join("info"), top: Some(top.to_path_buf()) })
+		.collect()
+}
+
+/// The trashes of all disks but the home one. Not of network folders: one that does not
+/// answer would stop everything here.
+fn other_trashes() -> Vec<Trash> {
+	let id = |p: &Path| fs::metadata(p).map(|m| (m.dev(), m.ino()));
+	let mut seen: std::collections::HashSet<_> = id(&trash_files_dir()).into_iter().collect();
+	mounts()
+		.lines()
+		.filter_map(|l| {
+			let mut f = l.split(' ');
+			f.next()?.starts_with("/dev/").then(|| f.next().map(mount_name))?
+		})
+		.flat_map(|top| trashes_at(&top))
+		// a disk may be mounted twice
+		.filter(|t| id(&t.files).is_ok_and(|i| seen.insert(i)))
+		.collect()
+}
+
+/// The disks that are open. A test only has those it names: emptying the trash in one must
+/// not reach the disks of the person who runs it.
+fn mounts() -> String {
+	if cfg!(test) {
+		return std::env::var("TOREN_FILES_TEST_MOUNTS").unwrap_or_default();
+	}
+	// a name on it may be in any encoding, and one of them must not hide all others
+	String::from_utf8_lossy(&fs::read("/proc/self/mounts").unwrap_or_default()).into_owned()
+}
+
+/// The place without links on the way to it; its own name stays, link or not.
+fn real(place: &Path) -> PathBuf {
+	for dir in place.ancestors().skip(1) {
+		if let (Ok(true_dir), Ok(rest)) = (fs::canonicalize(dir), place.strip_prefix(dir)) {
+			return true_dir.join(rest);
+		}
+	}
+	place.to_path_buf()
+}
+
+/// Something that is mounted at this place or in it. Deleting the folder would go on into
+/// that disk, or into the folder that is shown there a second time.
+fn mounted_in(place: &Path, mounts: &str) -> Option<PathBuf> {
+	let place = real(place);
+	mounts.lines().filter_map(|l| l.split(' ').nth(1)).map(mount_name).find(|m| m.starts_with(&place))
+}
+
+/// A mount point as the kernel writes it, "\\040" for a space.
+fn mount_name(s: &str) -> PathBuf {
+	use std::os::unix::ffi::OsStringExt;
+
+	let b = s.as_bytes();
+	let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+	while i < b.len() {
+		let code =
+			b.get(i + 1..i + 4).filter(|_| b[i] == b'\\').and_then(|c| std::str::from_utf8(c).ok());
+		if let Some(c) = code.and_then(|c| u8::from_str_radix(c, 8).ok()) {
+			out.push(c);
+			i += 4;
+		} else {
+			out.push(b[i]);
+			i += 1;
+		}
+	}
+	PathBuf::from(std::ffi::OsString::from_vec(out))
+}
+
+/// Where the disk that holds this place is mounted.
+fn disk_of(place: &Path) -> Option<PathBuf> {
+	let mut way =
+		place.ancestors().skip(1).filter_map(|p| fs::metadata(p).ok().map(|m| (p, m.dev())));
+	let (mut top, dev) = way.next()?;
+	for (p, d) in way {
+		if d != dev {
+			break;
+		}
+		top = p;
+	}
+	Some(top.to_path_buf())
+}
+
+/// The trash this is an item of. Told from where it is: a disk may be mounted twice, or
+/// have a part of itself mounted in it.
+fn trash_with(item: &Path) -> Option<Trash> {
+	let files = item.parent()?;
+	std::iter::once(Trash::home())
+		.chain(files.ancestors().skip(2).take(2).flat_map(trashes_at))
+		.find(|t| t.files == files)
+}
+
 pub fn percent_decode(s: &str) -> String {
+	percent_path(s).to_string_lossy().into_owned()
+}
+
+/// A path as it was, also when its name is not UTF-8.
+pub fn percent_path(s: &str) -> PathBuf {
+	use std::os::unix::ffi::OsStringExt;
+
 	let bytes = s.as_bytes();
 	let mut out = Vec::with_capacity(bytes.len());
 	let mut i = 0;
@@ -268,20 +428,28 @@ pub fn percent_decode(s: &str) -> String {
 		out.push(bytes[i]);
 		i += 1;
 	}
-	String::from_utf8_lossy(&out).into_owned()
+	PathBuf::from(std::ffi::OsString::from_vec(out))
 }
 
 /// The entry of the trash that was here before; the newest, if there are more.
 pub fn trash_of(place: &Path) -> Option<PathBuf> {
-	let line = |raw: &str, key: &str| {
-		raw.lines().find_map(|l| l.strip_prefix(key).map(|v| v.trim().to_string()))
-	};
+	// behind a link it is on another disk than the folder with the link
+	let disk = disk_of(&real(place)).map(|top| trashes_at(&top)).unwrap_or_default();
+	newest_in(std::iter::once(Trash::home()).chain(disk), place)
+}
+
+fn newest_in(trashes: impl Iterator<Item = Trash>, place: &Path) -> Option<PathBuf> {
+	let true_place = real(place);
 	let mut found: Vec<(String, PathBuf)> = Vec::new();
-	for info in fs::read_dir(trash_info_dir()).ok()?.flatten() {
-		let Ok(raw) = fs::read_to_string(info.path()) else { continue };
-		if line(&raw, "Path=").is_some_and(|p| Path::new(&percent_decode(&p)) == place) {
-			let file = trash_files_dir().join(info.path().file_stem()?);
-			found.push((line(&raw, "DeletionDate=").unwrap_or_default(), file));
+	for trash in trashes {
+		for info in fs::read_dir(&trash.info).into_iter().flatten().flatten() {
+			let Ok(raw) = fs::read_to_string(info.path()) else { continue };
+			let path = info.path();
+			let Some(name) = path.file_stem() else { continue };
+			if trash.origin(&raw).is_some_and(|p| p == place || p == true_place) {
+				let date = raw.lines().find_map(|l| l.strip_prefix("DeletionDate=")).unwrap_or_default();
+				found.push((date.trim().to_string(), trash.files.join(name)));
+			}
 		}
 	}
 	found.sort();
@@ -289,25 +457,26 @@ pub fn trash_of(place: &Path) -> Option<PathBuf> {
 }
 
 pub fn restore_from_trash(paths: &[PathBuf]) -> Result<(), String> {
-	let info_dir = trash_info_dir();
 	for path in paths {
 		let Some(name) = path.file_name() else {
 			continue;
 		};
-		let mut info_name = name.to_os_string();
-		info_name.push(".trashinfo");
-		let info_path = info_dir.join(info_name);
+		// what is in a trashed folder has no record; one with its name is of something else
+		let trash = trash_with(path).ok_or_else(|| {
+			format!("“{}” can only be restored with its folder", name.to_string_lossy())
+		})?;
+		let info_path = trash.record(name);
 		let raw = fs::read_to_string(&info_path)
 			.map_err(|_| format!("Missing restore metadata for {}", name.to_string_lossy()))?;
-		let orig_raw = raw
-			.lines()
-			.find_map(|l| l.strip_prefix("Path="))
-			.ok_or_else(|| format!("Invalid .trashinfo for {}", name.to_string_lossy()))?;
-		let orig_path = PathBuf::from(percent_decode(orig_raw.trim()));
+		let orig_path = trash
+			.origin(&raw)
+			.filter(|p| trash.reaches(p))
+			.ok_or_else(|| format!("It is not known where “{}” was", name.to_string_lossy()))?;
 		if let Some(parent) = orig_path.parent() {
 			fs::create_dir_all(parent).map_err(|e| e.to_string())?;
 		}
-		let dst = if orig_path.exists() {
+		// a link that leads nowhere is there too
+		let dst = if fs::symlink_metadata(&orig_path).is_ok() {
 			if let Some(parent) = orig_path.parent() {
 				unique_copy_path(parent, orig_path.file_name().unwrap_or(name).to_string_lossy().as_ref())
 			} else {
@@ -365,27 +534,46 @@ fn make_dirs_writable(path: &Path) {
 
 /// Deletes all it can, then reports the first failure and how many there were.
 pub fn delete_permanently(paths: &[PathBuf]) -> Result<(), String> {
-	delete_from(paths, &trash_files_dir(), &trash_info_dir())
+	let (mut errors, mounts) = (Vec::new(), mounts());
+	for path in paths {
+		let trash = trash_with(path).unwrap_or_else(Trash::home);
+		delete_one(path, &trash.files, &trash.info, &mounts, &mut errors);
+	}
+	first_error(errors)
 }
 
 fn delete_from(paths: &[PathBuf], files_dir: &Path, info_dir: &Path) -> Result<(), String> {
-	let mut errors = Vec::new();
+	let (mut errors, mounts) = (Vec::new(), mounts());
 	for path in paths {
-		// Only an item in the trash has a record there; a file elsewhere may share
-		// its name with a trashed one.
-		let trashed = path.parent() == Some(files_dir);
-		let removed = if trashed { remove_trashed(path) } else { remove_entry(path) };
-		if let Err(e) = removed {
-			errors.push(format!("{}: {e}", path.display()));
-			continue;
-		}
-		if let (true, Some(name)) = (trashed, path.file_name()) {
-			let mut info_name = name.to_os_string();
-			info_name.push(".trashinfo");
-			let _ = fs::remove_file(info_dir.join(info_name));
-		}
+		delete_one(path, files_dir, info_dir, &mounts, &mut errors);
 	}
 	first_error(errors)
+}
+
+fn delete_one(
+	path: &Path,
+	files_dir: &Path,
+	info_dir: &Path,
+	mounts: &str,
+	errors: &mut Vec<String>,
+) {
+	if let Some(disk) = mounted_in(path, mounts) {
+		errors.push(format!("{}: a disk is open in it, at {}", path.display(), disk.display()));
+		return;
+	}
+	// Only an item in the trash has a record there; a file elsewhere may share
+	// its name with a trashed one.
+	let trashed = path.parent() == Some(files_dir);
+	let removed = if trashed { remove_trashed(path) } else { remove_entry(path) };
+	if let Err(e) = removed {
+		errors.push(format!("{}: {e}", path.display()));
+		return;
+	}
+	if let (true, Some(name)) = (trashed, path.file_name()) {
+		let mut info_name = name.to_os_string();
+		info_name.push(".trashinfo");
+		let _ = fs::remove_file(info_dir.join(info_name));
+	}
 }
 
 fn first_error(errors: Vec<String>) -> Result<(), String> {
@@ -397,7 +585,11 @@ fn first_error(errors: Vec<String>) -> Result<(), String> {
 }
 
 pub fn empty_trash() -> Result<(), String> {
-	empty_trash_in(&trash_files_dir(), &trash_info_dir())
+	// all of them, also when one fails
+	std::iter::once(Trash::home())
+		.chain(other_trashes())
+		.map(|t| empty_trash_in(&t.files, &t.info))
+		.fold(Ok(()), Result::and)
 }
 
 fn empty_trash_in(files_dir: &Path, info_dir: &Path) -> Result<(), String> {
@@ -458,17 +650,17 @@ pub fn unique_copy_path(dir: &Path, name: &str) -> PathBuf {
 	let p = Path::new(name);
 	let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
 	let ext = p.extension().and_then(|s| s.to_str());
-	for i in 1..1000 {
+	for i in 1_u64.. {
 		let candidate = match ext {
 			Some(e) if !e.is_empty() => format!("{stem}_copy{i}.{e}"),
 			_ => format!("{stem}_copy{i}"),
 		};
 		let full = dir.join(candidate);
-		if !full.exists() {
+		if fs::symlink_metadata(&full).is_err() {
 			return full;
 		}
 	}
-	dir.join(format!("{name}_copy"))
+	unreachable!("there is always a number left")
 }
 
 fn natsort(a: &[u8], b: &[u8], insensitive: bool) -> Ordering {
@@ -561,12 +753,16 @@ pub fn extract_archive(archive: &Path, dest_dir: &Path, stop: &AtomicBool) -> Re
 		c
 	};
 	let mut done = finish(&mut cmd, stop);
+	let mut unzip = cmd.get_program() == "unzip";
 	if matches!(&done, Err(e) if e.kind() == io::ErrorKind::NotFound) {
 		// bsdtar reads them all; k leaves the files that are there
+		unzip = false;
 		done = finish(Command::new("bsdtar").arg("-xkf").arg(archive).arg("-C").arg(dest_dir), stop);
 	}
 	match done {
 		Ok(s) if s.success() => Ok(()),
+		// 1 is a warning: it is unpacked, but its names were written in an odd way
+		Ok(s) if unzip && s.code() == Some(1) => Ok(()),
 		Err(e) if stop.load(Relaxed) => Err(e.to_string()),
 		Err(_) => Err("No program for this kind of archive is installed".to_string()),
 		Ok(_) => Err("The archive is damaged, or needs a password".to_string()),
@@ -583,7 +779,7 @@ pub fn compress_items(
 		return Err("Nothing is selected".to_string());
 	}
 	let out_path = dest_dir.join(archive_name);
-	if out_path.exists() {
+	if fs::symlink_metadata(&out_path).is_ok() {
 		return Err(format!("“{archive_name}” is already there"));
 	}
 	let lower = archive_name.to_ascii_lowercase();
@@ -787,6 +983,161 @@ mod tests {
 		assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o555);
 
 		fs::remove_dir_all(&base).unwrap();
+	}
+
+	#[test]
+	fn the_trash_of_another_disk() {
+		let top = std::env::temp_dir().join(format!("toren_yazi_disk_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&top);
+		let trash = top.join(format!(".Trash-{}", unsafe { libc::getuid() }));
+		fs::create_dir_all(trash.join("files")).unwrap();
+		fs::create_dir_all(trash.join("info")).unwrap();
+		for (name, date) in [("a b", "2026-01-01T10:00:00"), ("a b.2", "2026-02-01T10:00:00")] {
+			fs::write(trash.join("files").join(name), date).unwrap();
+			// relative to the disk, as the trash specification wants it there
+			let record = format!("[Trash Info]\nPath=my/a%20b\nDeletionDate={date}\n");
+			fs::write(trash.join("info").join(format!("{name}.trashinfo")), record).unwrap();
+		}
+		let place = top.join("my/a b");
+		// the same place by way of a link
+		std::os::unix::fs::symlink(&top, top.join("way")).unwrap();
+		assert!(newest_in(trashes_at(&top).into_iter(), &top.join("way/my/a b")).is_some());
+		let newest = newest_in(trashes_at(&top).into_iter(), &place).unwrap();
+		assert_eq!(newest, trash.join("files/a b.2"));
+		let t = &trashes_at(&top)[0];
+		let record = fs::read_to_string(t.record(newest.file_name().unwrap())).unwrap();
+		assert_eq!(t.origin(&record).unwrap(), place);
+
+		// a link to somewhere else is not a trash
+		fs::rename(&trash, top.join("real")).unwrap();
+		std::os::unix::fs::symlink(top.join("real"), &trash).unwrap();
+		assert!(trashes_at(&top).is_empty());
+		fs::remove_dir_all(&top).unwrap();
+
+		// a shared one without the sticky bit is not either; with it, it is
+		use std::os::unix::fs::PermissionsExt;
+		let shared = top.join(".Trash");
+		let mine = shared.join(unsafe { libc::getuid() }.to_string());
+		fs::create_dir_all(mine.join("files")).unwrap();
+		fs::create_dir_all(mine.join("info")).unwrap();
+		assert!(trashes_at(&top).is_empty());
+		fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+		assert_eq!(trash_with(&mine.join("files/x")).unwrap().top.as_deref(), Some(top.as_path()));
+		assert!(trash_with(&mine.join("files/x/y")).is_none());
+
+		assert_eq!(mount_name("/run/media/me/My\\040Disk"), Path::new("/run/media/me/My Disk"));
+		assert_eq!(disk_of(Path::new("/proc/self/gone/x")).as_deref(), Some(Path::new("/proc")));
+	}
+
+	#[test]
+	fn a_disk_in_a_folder_is_not_deleted_with_it() {
+		let base = std::env::temp_dir().join(format!("toren_yazi_mounted_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&base);
+		let (files, info) = (base.join("files"), base.join("info"));
+		fs::create_dir_all(files.join("old/my disk")).unwrap();
+		fs::create_dir_all(files.join("old one")).unwrap();
+		fs::create_dir_all(&info).unwrap();
+		fs::write(files.join("old/my disk/photo"), "keep me").unwrap();
+		let line = |p: &Path| {
+			format!("/dev/x / ext4 rw 0 0\n/dev/x {} ext4 rw 0 0\n", p.display())
+				.replace("my disk", "my\\040disk")
+		};
+		let mounts = line(&files.join("old/my disk"));
+		let mut errors = Vec::new();
+		delete_one(&files.join("old"), &files, &info, &mounts, &mut errors);
+		assert!(errors.len() == 1 && files.join("old/my disk/photo").exists(), "{errors:?}");
+		// one beside it, whose name only begins the same
+		delete_one(&files.join("old one"), &files, &info, &mounts, &mut errors);
+		assert!(errors.len() == 1 && !files.join("old one").exists());
+		// a link to the disk is only a link
+		std::os::unix::fs::symlink(files.join("old/my disk"), files.join("link")).unwrap();
+		delete_one(&files.join("link"), &files, &info, &mounts, &mut errors);
+		assert!(errors.len() == 1 && fs::symlink_metadata(files.join("link")).is_err());
+		assert!(files.join("old/my disk/photo").exists());
+		fs::remove_dir_all(&base).unwrap();
+	}
+
+	#[test]
+	fn a_record_only_speaks_for_its_own_disk() {
+		let base = std::env::temp_dir().join(format!("toren_yazi_origin_{}", std::process::id()));
+		let _ = fs::remove_dir_all(&base);
+		let top = base.join("disk");
+		fs::create_dir_all(&top).unwrap();
+		std::os::unix::fs::symlink(&base, top.join("out")).unwrap();
+		let t = Trash { files: top.join("f"), info: top.join("i"), top: Some(top.clone()) };
+		assert_eq!(t.origin("Path=a/b%FF").unwrap().as_os_str().len(), top.as_os_str().len() + 5);
+		assert_eq!(t.origin(&format!("Path={}/a", top.display())), Some(top.join("a")));
+		for bad in ["Path=../x", "Path=a/../../x", "Path=/etc/x", "Path=", "nothing"] {
+			assert_eq!(t.origin(bad), None, "{bad}");
+		}
+		assert!(t.reaches(&top.join("new/a")) && !t.reaches(&top.join("out/new/a")));
+		assert_eq!(Trash::home().origin("Path=x"), None);
+		fs::remove_dir_all(&base).unwrap();
+	}
+
+	/// In a process of its own, whose trash and other disk are in a folder of the test.
+	#[test]
+	fn two_trashes_and_the_same_name_in_both() {
+		let Some(d) = std::env::var_os("TOREN_FILES_DISKS_TEST").map(PathBuf::from) else {
+			let d = std::env::temp_dir().join(format!("toren_yazi_disks_{}", std::process::id()));
+			let _ = fs::remove_dir_all(&d);
+			fs::create_dir_all(&d).unwrap();
+			std::os::unix::fs::symlink(d.join("disk"), d.join("again")).unwrap();
+			let mounts = ["disk", "again"].map(|n| format!("/dev/x {} ext4 rw 0 0", d.join(n).display()));
+			let out = Command::new(std::env::current_exe().unwrap())
+				.args(["--exact", "fs_worker::tests::two_trashes_and_the_same_name_in_both", "--nocapture"])
+				.env("TOREN_FILES_DISKS_TEST", &d)
+				.env("TOREN_FILES_TEST_MOUNTS", mounts.join("\n"))
+				.env("XDG_DATA_HOME", d.join("data"))
+				.output()
+				.unwrap();
+			let _ = fs::remove_dir_all(&d);
+			assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+			return;
+		};
+		let (home, info) = (trash_files_dir(), trash_info_dir());
+		assert!(home.starts_with(&d));
+		let disk = d.join("disk");
+		let there = disk.join(format!(".Trash-{}", unsafe { libc::getuid() }));
+		for p in [&home, &info, &there.join("files/a"), &there.join("info")] {
+			fs::create_dir_all(p).unwrap();
+		}
+		let mine = d.join("mine/a");
+		fs::write(home.join("a"), "home").unwrap();
+		fs::write(info.join("a.trashinfo"), format!("Path={}\n", mine.display())).unwrap();
+		fs::write(there.join("files/a/a"), "inside").unwrap();
+		fs::write(there.join("files/.dot"), "").unwrap();
+		fs::write(there.join("info/a.trashinfo"), "Path=dir/a\n").unwrap();
+		fs::write(disk.join("a"), "not trashed").unwrap();
+
+		// both are shown, the disk that is there twice once, and also a hidden one
+		let list = || read_dir_entries(&home, false, SortBy::Name, false).unwrap();
+		let shown: Vec<PathBuf> = list().into_iter().map(|e| e.path).collect();
+		let theirs = there.join("files/a");
+		assert_eq!(shown, [theirs.clone(), there.join("files/.dot"), home.join("a")]);
+
+		// a file in a trashed folder does not get the record of its namesake
+		assert!(restore_from_trash(&[theirs.join("a")]).is_err());
+		assert!(theirs.join("a").exists() && info.join("a.trashinfo").exists());
+
+		// each goes back to its own place; a link there, though it leads nowhere, stays
+		fs::create_dir_all(disk.join("dir")).unwrap();
+		std::os::unix::fs::symlink("nowhere", disk.join("dir/a")).unwrap();
+		restore_from_trash(std::slice::from_ref(&theirs)).unwrap();
+		assert!(fs::read_link(disk.join("dir/a")).is_ok() && disk.join("dir/a_copy1/a").exists());
+		assert!(info.join("a.trashinfo").exists() && !there.join("info/a.trashinfo").exists());
+		assert!(home.join("a").exists() && !mine.exists());
+
+		// one of two with the same name is deleted
+		fs::write(&theirs, "disk").unwrap();
+		fs::write(there.join("info/a.trashinfo"), "Path=dir/a\n").unwrap();
+		delete_permanently(&[home.join("a")]).unwrap();
+		assert!(!info.join("a.trashinfo").exists());
+		assert!(theirs.exists() && there.join("info/a.trashinfo").exists());
+
+		empty_trash().unwrap();
+		assert!(list().is_empty() && !there.join("info/a.trashinfo").exists());
+		assert!(disk.join("a").exists() && disk.join("dir/a_copy1/a").exists());
 	}
 
 	#[test]

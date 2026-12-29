@@ -95,6 +95,12 @@ impl TabState {
 			.collect()
 	}
 
+	/// The selected entries that are shown.
+	pub fn chosen(&self) -> impl Iterator<Item = &FileEntry> {
+		let shown = self.filtered_indices().into_iter().map(|i| &self.entries[i]);
+		shown.filter(|e| self.selected.contains(&e.path))
+	}
+
 	pub fn current_entry(&self) -> Option<&FileEntry> {
 		let visible = self.filtered_indices();
 		visible.get(self.cursor).and_then(|&idx| self.entries.get(idx))
@@ -212,6 +218,9 @@ pub struct TorenYaziApp {
 	pub modal: Option<ModalKind>,
 	/// The dialog has just opened.
 	pub modal_new: bool,
+	pub modal_at: Instant,
+	/// Questions that came up while another one was open.
+	waiting: Vec<ModalKind>,
 	pub clipboard: Option<Clipboard>,
 	message: Option<Message>,
 	pub jobs: Vec<Job>,
@@ -273,6 +282,8 @@ impl TorenYaziApp {
 			focus_path_input: false,
 			modal: None,
 			modal_new: false,
+			modal_at: Instant::now(),
+			waiting: Vec::new(),
 			clipboard: None,
 			message: None,
 			jobs: Vec::new(),
@@ -327,7 +338,14 @@ impl TorenYaziApp {
 		self.message.as_ref().map(|m| (m.text.as_str(), m.undo && !self.undos.is_empty()))
 	}
 
+	/// Asks when the question that is open now has been answered. One that takes its place
+	/// would get the click that was meant for the other.
+	pub fn ask_later(&mut self, modal: ModalKind) {
+		self.waiting.push(modal);
+	}
+
 	pub fn ask(&mut self, modal: ModalKind) {
+		self.modal_at = Instant::now();
 		self.modal = Some(modal);
 		self.modal_new = true;
 	}
@@ -365,7 +383,7 @@ impl TorenYaziApp {
 				}
 			}
 			if let Some(kept) = out.kept {
-				self.ask(ModalKind::TrashFailed { targets: kept.kept, reason: kept.reason });
+				self.ask_later(ModalKind::TrashFailed { targets: kept.kept, reason: kept.reason });
 			}
 			let tab = self.tab_mut();
 			if out.show.as_ref().and_then(|p| p.parent()) == Some(tab.cwd.as_path()) {
@@ -418,6 +436,10 @@ impl TorenYaziApp {
 
 	/// Move items to the trash; ask what to do with any the trash refused.
 	pub fn trash_items(&mut self, targets: Vec<PathBuf>) {
+		// a second time would lose where they were
+		if self.is_in_trash() {
+			return self.say("This is in the trash already");
+		}
 		self.start(Work::Trash(targets));
 	}
 
@@ -460,6 +482,10 @@ impl TorenYaziApp {
 
 	/// Copies or moves; asks first when a name is taken.
 	pub fn transfer(&mut self, sources: Vec<PathBuf>, dest: PathBuf, cut: bool) {
+		// without a record it could not be restored
+		if dest == trash_files_dir() {
+			return self.say("Use Delete to move things to the trash");
+		}
 		let taken = clashes(&sources, &dest);
 		if taken.is_empty() {
 			self.transfer_with(sources, dest, cut, None);
@@ -646,12 +672,13 @@ impl TorenYaziApp {
 		}
 	}
 
-	/// The selected entries in the order they are shown, or else the current one.
+	/// The selected entries in the order they are shown, or else the current one. Not
+	/// those that a search hides.
 	pub fn target_paths(&self) -> Vec<PathBuf> {
 		let tab = self.tab();
-		if !tab.selected.is_empty() {
-			let all = tab.entries.iter().map(|e| &e.path);
-			return all.filter(|p| tab.selected.contains(*p)).cloned().collect();
+		let chosen: Vec<PathBuf> = tab.chosen().map(|e| e.path.clone()).collect();
+		if !chosen.is_empty() {
+			return chosen;
 		}
 		tab.current_entry().map(|e| vec![e.path.clone()]).unwrap_or_default()
 	}
@@ -710,6 +737,7 @@ impl TorenYaziApp {
 				continue;
 			}
 			let tab = self.tab_mut();
+			let current = tab.current_entry().map(|e| e.path.clone());
 			tab.entries = res.entries;
 			if !tab.deep {
 				tab.parent_entries = res.parent_entries;
@@ -718,10 +746,15 @@ impl TorenYaziApp {
 			tab.loaded = true;
 			let there: HashSet<&PathBuf> = tab.entries.iter().map(|e| &e.path).collect();
 			tab.selected.retain(|p| there.contains(p));
-			if let Some(target) = tab.pending_select.take() {
-				if let Some(pos) = tab.entries.iter().position(|e| e.path == target) {
+			// The same one stays the current one when others came before it: a key would
+			// be for another file than the one that was chosen
+			if let Some(target) = tab.pending_select.take().or(current) {
+				let shown = tab.filtered_indices();
+				if let Some(pos) = shown.iter().position(|&i| tab.entries[i].path == target) {
+					if pos != tab.cursor {
+						tab.anchor = pos;
+					}
 					tab.cursor = pos;
-					tab.anchor = pos;
 				}
 			}
 			tab.cursor = tab.cursor.min(tab.filtered_indices().len().saturating_sub(1));
@@ -873,10 +906,13 @@ impl TorenYaziApp {
 		} else if pressed(Key::D) || pressed(Key::Delete) {
 			self.remove(self.target_paths());
 		} else if pressed(Key::R) || pressed(Key::F2) {
-			if let Some(e) = self.tab().current_entry().cloned() {
+			if self.is_in_trash() {
+				// its record would not find it any more
+				self.say("Restore it first, to give it another name");
+			} else if let Some(e) = self.tab().current_entry().cloned() {
 				self.ask(ModalKind::Rename { target: e.path, name: e.name });
 			}
-		} else if pressed(Key::A) {
+		} else if pressed(Key::A) && !self.is_in_trash() {
 			self.ask(ModalKind::NewEntry { name: String::new(), is_dir: m.shift });
 		} else if pressed(Key::Slash) {
 			self.focus_filter = true;
@@ -941,8 +977,15 @@ impl TorenYaziApp {
 		self.handle_keys();
 		self.request_preview_if_needed();
 
+		if self.modal.is_none() && !self.waiting.is_empty() {
+			let next = self.waiting.remove(0);
+			self.ask(next);
+		}
 		self.draw(ctx);
 		self.draw_dialog(ctx);
+		if self.modal.is_none() && !self.waiting.is_empty() {
+			ctx.request_repaint();
+		}
 		self.search_when_typed();
 
 		// Let go somewhere that takes nothing
@@ -976,6 +1019,22 @@ pub fn name_of(path: &Path) -> String {
 mod tests {
 	use super::*;
 	use crate::fs_worker::{SortBy, read_dir_entries};
+
+	#[test]
+	fn what_a_search_hides_is_not_chosen() {
+		let base = std::env::temp_dir().join(format!("toren_files_chosen_{}", std::process::id()));
+		fs::create_dir_all(&base).unwrap();
+		for n in ["apple", "pear"] {
+			fs::write(base.join(n), "").unwrap();
+		}
+		let mut tab = TabState::new(base.clone());
+		tab.entries = Arc::new(read_dir_entries(&base, false, SortBy::Name, false).unwrap());
+		tab.selected = tab.entries.iter().map(|e| e.path.clone()).collect();
+		assert_eq!(tab.chosen().count(), 2);
+		tab.filter = "pear".into();
+		assert_eq!(tab.chosen().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["pear"]);
+		fs::remove_dir_all(&base).unwrap();
+	}
 
 	#[test]
 	fn clicks_select_as_everywhere_else() {

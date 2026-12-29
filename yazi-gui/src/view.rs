@@ -191,7 +191,9 @@ impl TorenYaziApp {
 		}
 		if let Some((dir, new_tab)) = go {
 			if dir == trash {
-				let _ = fs::create_dir_all(&trash);
+				// for the person alone, as the desktop makes it
+				use std::os::unix::fs::DirBuilderExt;
+				let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&trash);
 			}
 			if new_tab {
 				self.open_tab(dir);
@@ -561,8 +563,7 @@ impl TorenYaziApp {
 			.show(ctx, |ui| {
 				ui.horizontal_centered(|ui| {
 					let tab = self.tab();
-					let chosen: Vec<&FileEntry> =
-						tab.entries.iter().filter(|e| tab.selected.contains(&e.path)).collect();
+					let chosen: Vec<&FileEntry> = tab.chosen().collect();
 					let left = if !chosen.is_empty() {
 						let size: u64 = chosen.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
 						let size = if size > 0 { format!(", {}", format_size(size)) } else { String::new() };
