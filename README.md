@@ -43,6 +43,8 @@ The file manager of [Toren Linux](https://github.com/mohitjoer/Toren-Linux). A s
 
 A click with the middle button opens a folder in a new tab.
 
+Minimise hides the window; its icon in the dock, or Super+Tab, brings it back to the workspace one is on.
+
 ## Uses, where they are installed
 
 `gio` (trash, servers), `udisksctl` (drives), `ffmpegthumbnailer` and `pdftoppm` (pictures of videos and PDFs), `tar`, `unzip`, `zip` and `7z`, or `bsdtar` for all of them (archives), `gvfs-smb` (Windows shares).

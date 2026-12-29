@@ -13,6 +13,7 @@ pub const UP: &str = "\u{e5d8}";
 pub const REFRESH: &str = "\u{e5d5}";
 pub const SEARCH: &str = "\u{e8b6}";
 pub const CLOSE: &str = "\u{e5cd}";
+pub const MINIMISE: &str = "\u{e15b}";
 pub const ADD: &str = "\u{e145}";
 pub const GRID: &str = "\u{e9b0}";
 pub const LIST: &str = "\u{e8ef}";

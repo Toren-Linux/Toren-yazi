@@ -18,6 +18,8 @@ struct Person {
 	time: f64,
 	/// When the window wants to be drawn again if nothing happens.
 	next_frame: Duration,
+	/// What the window asked the desktop for.
+	asked: Vec<eframe::egui::ViewportCommand>,
 	/// All text on the screen, and where it is.
 	seen: Vec<(String, Rect)>,
 	size: eframe::egui::Vec2,
@@ -45,6 +47,7 @@ impl Person {
 			dir,
 			time: 0.0,
 			next_frame: Duration::ZERO,
+			asked: Vec::new(),
 			seen: Vec::new(),
 			size: vec2(1200.0, 760.0),
 		};
@@ -65,6 +68,7 @@ impl Person {
 		let app = &mut self.app;
 		let out = self.ctx.run(input, |ctx| app.frame(ctx));
 		self.next_frame = out.viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
+		self.asked.extend(out.viewport_output.values().flat_map(|v| v.commands.clone()));
 		self.seen.clear();
 		for shape in out.shapes {
 			look(&shape.shape, &mut self.seen);
@@ -612,5 +616,16 @@ fn programs_and_servers() {
 	assert_eq!(me.here(), stick);
 	let ejects = me.seen.iter().filter(|(t, _)| t == "\u{e8fb}").count();
 	assert_eq!(ejects, 1, "only one that is open can be closed");
+	me.done();
+}
+
+#[test]
+fn minimise_and_close() {
+	use eframe::egui::ViewportCommand as Ask;
+	let mut me = Person::new("close");
+	me.click("\u{e15b}");
+	assert!(me.asked.contains(&Ask::Minimized(true)) && !me.asked.contains(&Ask::Close));
+	me.click("\u{e5cd}");
+	assert!(me.asked.contains(&Ask::Close));
 	me.done();
 }

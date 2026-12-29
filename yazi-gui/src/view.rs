@@ -292,6 +292,13 @@ impl TorenYaziApp {
 					ui.add_space(6.0);
 					ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
 						ui.spacing_mut().item_spacing.x = 2.0;
+						if self.close_button(ui) {
+							ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+						}
+						if self.tool(ui, icons::MINIMISE, "Minimise", true, false) {
+							self.away.go(ctx);
+						}
+						ui.add_space(8.0);
 						if self.tool(ui, icons::PREVIEW, "Preview  F3", true, self.settings.preview) {
 							self.change(|s| s.preview = !s.preview);
 						}
@@ -336,6 +343,19 @@ impl TorenYaziApp {
 			icons::glyph(p, Rect::from_center_size(rect.center(), Vec2::splat(20.0)), icon, color);
 		}
 		resp.on_hover_text(tip).clicked()
+	}
+
+	/// Quiet like the others, and red under the pointer.
+	fn close_button(&self, ui: &mut Ui) -> bool {
+		let t = &self.theme;
+		let (rect, resp) = ui.allocate_exact_size(Vec2::splat(BAR), Sense::click());
+		let over = resp.hovered();
+		if over {
+			ui.painter().rect_filled(rect, t.corner(), t.danger);
+		}
+		let at = Rect::from_center_size(rect.center(), Vec2::splat(20.0));
+		icons::glyph(ui.painter(), at, icons::CLOSE, if over { t.on_danger } else { t.dim });
+		resp.on_hover_text("Close").clicked()
 	}
 
 	fn search(&mut self, ui: &mut Ui) {

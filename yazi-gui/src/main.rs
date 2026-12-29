@@ -1,4 +1,5 @@
 mod app;
+mod away;
 mod clipboard;
 mod dialogs;
 mod drives;

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use eframe::egui::{self, Key, Modifiers, TextureHandle};
 use tokio::runtime::Runtime;
 
+use crate::away::Away;
 use crate::clipboard;
 use crate::drives::{self, Drive};
 use crate::fs_worker::{
@@ -223,6 +224,7 @@ pub struct TorenYaziApp {
 	search_at: Option<Instant>,
 	pasted: bool,
 	closing: Option<Instant>,
+	pub away: Away,
 	pub bookmarks: Vec<PathBuf>,
 	pub drives: Vec<Drive>,
 	/// What is being dragged: the entry under the pointer, and all that goes with it.
@@ -281,6 +283,7 @@ impl TorenYaziApp {
 			search_at: None,
 			pasted: false,
 			closing: None,
+			away: Away::default(),
 			bookmarks: settings::load_bookmarks(),
 			drives: Vec::new(),
 			dragging: None,
@@ -932,6 +935,7 @@ impl TorenYaziApp {
 		self.poll_jobs();
 		self.hear();
 		self.stay_for_work();
+		self.away.look(ctx.input(|i| i.focused));
 		self.thumbs.collect(ctx);
 		self.look_for_changes();
 		self.handle_keys();
