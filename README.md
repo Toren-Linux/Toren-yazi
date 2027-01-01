@@ -11,7 +11,7 @@ The file manager of [Toren Linux](https://github.com/mohitjoer/Toren-Linux). A s
 - Asks when a name is taken; what is replaced goes to the trash
 - Copy and paste files to and from other programs, and "Open with"
 - Search in the folder, and in all folders inside it
-- Trash with restore, folders pinned to the side bar, drives to open and take out safely, and folders of other computers (`smb`, `sftp`, `dav`, `ftp`, `nfs`)
+- Trash with restore, folders pinned to the side bar, drives to open and take out safely, and folders of other computers (`smb`, `sftp`, `dav`, `davs`, `ftp`, `ftps`, `nfs`)
 - Shows by itself what other programs change in the folder
 
 ## Keys
@@ -20,7 +20,7 @@ The file manager of [Toren Linux](https://github.com/mohitjoer/Toren-Linux). A s
 |---|---|
 | Arrows, or `j` `k` | Move; in the list and the columns ← goes up a folder and → opens |
 | Enter or `l` | Open |
-| Backspace or `h` | Up one folder |
+| Backspace, `h`, or `Alt+↑` | Up one folder |
 | `Alt+←` `Alt+→` | Back, forward |
 | Home `g` / End `G` | First / last |
 | Page Up / Page Down | Eight rows |
@@ -36,18 +36,18 @@ The file manager of [Toren Linux](https://github.com/mohitjoer/Toren-Linux). A s
 | `Ctrl+Shift+F` | Search in all folders inside too |
 | `.` or `Ctrl+H` | Hidden files |
 | `Ctrl+L` | Type a folder |
-| `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab` | New tab / close it / next one |
+| `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab` | New tab / close it / next one (`Ctrl+Shift+Tab` previous) |
 | F3 | Preview |
 | F5 or `Ctrl+R` | Read the folder again |
 | Escape | Let go of the selection and the search |
 
 A click with the middle button opens a folder in a new tab.
 
-Minimise hides the window; its icon in the dock, or Super+Tab, brings it back to the workspace one is on.
+Minimise hides the window; its icon in the dock, or Alt+Tab, brings it back to the workspace one is on.
 
 ## Uses, where they are installed
 
-`gio` (trash, servers), `udisksctl` (drives), `ffmpegthumbnailer` and `pdftoppm` (pictures of videos and PDFs), `tar`, `unzip`, `zip` and `7z`, or `bsdtar` for all of them (archives), `gvfs-smb` (Windows shares).
+`gio` (trash, servers), `udisksctl` (drives), `ffmpegthumbnailer` and `pdftoppm` (pictures of videos and PDFs), `tar`, `unzip`, `zip` and `7z`, or `bsdtar` (unpacking archives and making `.zip`), `gvfs-smb` (Windows shares).
 
 ## Build
 
